@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>label2pdf</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#b9bec5, #555b63); --soft: light-dark(#f3f5f7, #22262b); --muted: light-dark(#565d66, #a5adb7); --accent: light-dark(#0b5cad, #7db8f5); }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: 2rem 1rem; max-width: 44rem; font: 1rem/1.5 system-ui, sans-serif; background: light-dark(#fff, #16191d); color: light-dark(#1a1d21, #e8eaed); }
+  h1 { margin: 0; font-size: 1.5rem; }
+  p { margin: .25rem 0 1.25rem; color: var(--muted); }
+  #drop { display: block; padding: 2.5rem 1rem; border: 2px dashed var(--line); border-radius: 10px; background: var(--soft); text-align: center; cursor: pointer; }
+  #drop.over, #drop:focus-within { border-color: var(--accent); }
+  #drop strong { display: block; }
+  #drop span { color: var(--muted); font-size: .9rem; }
+  #file { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  #status { min-height: 1.5rem; margin: 1rem 0; }
+  #status.error { color: light-dark(#a8201a, #ff9b94); }
+  #actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-bottom: 1rem; }
+  #actions a { padding: .6rem 1.1rem; border: 1px solid var(--accent); border-radius: 8px; color: var(--accent); text-decoration: none; }
+  #actions a:first-child { background: var(--accent); color: light-dark(#fff, #10151a); }
+  iframe { width: 100%; aspect-ratio: 8.5 / 11; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>label2pdf</h1>
+<p>Puts a mailing label on the bottom half of a Letter page, ready for 2-up label sheets.</p>
+
+<form id="form" action="/convert" method="post" enctype="multipart/form-data">
+  <label id="drop">
+    <strong>Drop a label here, paste it, or click to choose</strong>
+    <span>PDF, PNG, JPG, GIF, WebP, TIFF or BMP</span>
+    <input id="file" type="file" name="label" accept="application/pdf,image/*" required>
+  </label>
+  <noscript><button>Convert</button></noscript>
+</form>
+
+<div id="status" role="status"></div>
+<div id="result" hidden>
+  <div id="actions">
+    <a id="open" target="_blank">Open to print</a>
+    <a id="save">Download</a>
+  </div>
+  <iframe id="preview" title="Preview of the finished page"></iframe>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let url, latest = 0;
+
+async function convert(file) {
+  const run = ++latest;
+  $("result").hidden = true;
+  $("status").className = "";
+  $("status").textContent = `Converting ${file.name || "label"}…`;
+  const body = new FormData();
+  body.append("label", file, file.name || "label");
+  try {
+    const res = await fetch("/convert", { method: "POST", body });
+    if (!res.ok) throw new Error((await res.text()).trim());
+    const pdf = await res.blob();
+    if (run !== latest) return;
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(pdf);
+    const pages = Number(res.headers.get("X-Label-Pages"));
+    $("open").href = $("save").href = $("preview").src = url;
+    $("save").download = (file.name || "label").replace(/\.[^.]*$/, "") + "-letter.pdf";
+    $("status").textContent = (pages > 1 ? `Found ${pages} labels, one per page. ` : "") +
+      "Check the preview, then print at 100% (Actual Size).";
+    $("result").hidden = false;
+  } catch (err) {
+    if (run !== latest) return;
+    $("status").className = "error";
+    $("status").textContent = err instanceof TypeError ? "Couldn't reach the server. Try again." : err.message;
+  }
+}
+
+$("file").addEventListener("change", e => {
+  if (e.target.files[0]) convert(e.target.files[0]);
+  e.target.value = "";
+});
+addEventListener("dragover", e => { e.preventDefault(); $("drop").classList.add("over"); });
+addEventListener("dragleave", e => { if (!e.relatedTarget) $("drop").classList.remove("over"); });
+addEventListener("drop", e => {
+  e.preventDefault();
+  $("drop").classList.remove("over");
+  if (e.dataTransfer.files[0]) convert(e.dataTransfer.files[0]);
+});
+addEventListener("paste", e => { if (e.clipboardData.files[0]) convert(e.clipboardData.files[0]); });
+</script>
+</body>
+</html>

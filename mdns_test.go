@@ -1,0 +1,53 @@
+package main
+
+import (
+	"net"
+	"testing"
+
+	"github.com/miekg/dns"
+)
+
+func TestResponder(t *testing.T) {
+	r := newResponder("Tom's Label Printer (2.0)", "label2pdf", "_ipp._tcp", "_universal", 8631, []string{"rp=ipp/print"},
+		func() []net.IP { return []net.IP{net.IPv4(192, 0, 2, 1)} })
+	for _, c := range []struct {
+		name   string
+		qtype  uint16
+		answer uint16 // 0 means no reply
+	}{
+		{"_ipp._tcp.local.", dns.TypePTR, dns.TypePTR},
+		{"_universal._sub._ipp._tcp.local.", dns.TypePTR, dns.TypePTR},
+		{"_services._dns-sd._udp.local.", dns.TypePTR, dns.TypePTR},
+		{r.instance, dns.TypeSRV, dns.TypeSRV},
+		{r.instance, dns.TypeTXT, dns.TypeTXT},
+		{"label2pdf.local.", dns.TypeA, dns.TypeA},
+		{"LABEL2PDF.local.", dns.TypeA, dns.TypeA},
+		{"label2pdf.local.", dns.TypeAAAA, dns.TypeNSEC},
+		{"other.local.", dns.TypeA, 0},
+		{"_http._tcp.local.", dns.TypePTR, 0},
+	} {
+		// Go through wire format, which is where name escaping goes wrong.
+		wire, err := new(dns.Msg).SetQuestion(c.name, c.qtype).Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := new(dns.Msg)
+		if err := q.Unpack(wire); err != nil {
+			t.Fatal(err)
+		}
+		m := r.answer(q)
+		if c.answer == 0 {
+			if m != nil {
+				t.Errorf("%s: unexpected reply %v", c.name, m)
+			}
+			continue
+		}
+		if m == nil || m.Answer[0].Header().Rrtype != c.answer {
+			t.Errorf("%s type %d: got %v", c.name, c.qtype, m)
+			continue
+		}
+		if _, err := m.Pack(); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+}

@@ -1,0 +1,21 @@
+services:
+  label2pdf:
+    build: .
+    image: label2pdf
+    restart: unless-stopped
+    # Host networking lets the app bind to chosen interfaces only, wait for
+    # Tailscale at boot, and announce the printer on the LAN.
+    network_mode: host
+    environment:
+      LISTEN_INTERFACE: ${LISTEN_INTERFACE:-tailscale0}
+      PORT: ${PORT:-8090}
+      PRINTER_URI: ${PRINTER_URI:-}
+      PRINTER_TRAY: ${PRINTER_TRAY:-by-pass-tray}
+      PRINTER_MEDIA_TYPE: ${PRINTER_MEDIA_TYPE:-labels}
+      PRINTER_NAME: ${PRINTER_NAME:-Label Printer}
+      IPP_PORT: ${IPP_PORT:-8631}
+      LAN_INTERFACE: ${LAN_INTERFACE:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1500m
