@@ -18,6 +18,9 @@ const (
 	pwgMagic = "RaS2"
 )
 
+// maxKeptPixels bounds the label crops held while the rest of a job is read.
+const maxKeptPixels = 200_000_000
+
 const errRaster = userError("That raster print job is damaged or in an unsupported format.")
 
 func isRaster(data []byte) bool {
@@ -42,6 +45,7 @@ func labelsFromRaster(ctx context.Context, data []byte) ([]*image.Gray, error) {
 
 	var hits []detection
 	crops := map[int]*image.Gray{}
+	kept := 0
 	for page := 0; ; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -63,7 +67,11 @@ func labelsFromRaster(ctx context.Context, data []byte) ([]*image.Gray, error) {
 		if d, ok := findLabel(img, float64(hdr.dpi)); ok {
 			d.page = page
 			hits = append(hits, d)
-			crops[page] = upscale(cropGray(img, d.Rect))
+			crop := cropGray(img, d.Rect)
+			if kept += len(crop.Pix); kept > maxKeptPixels {
+				return nil, userError("That print job is too large to process.")
+			}
+			crops[page] = crop
 		}
 	}
 	if len(hits) == 0 {
@@ -71,7 +79,7 @@ func labelsFromRaster(ctx context.Context, data []byte) ([]*image.Gray, error) {
 	}
 	var out []*image.Gray
 	for _, d := range chooseLabels(hits) {
-		out = append(out, crops[d.page])
+		out = append(out, upscale(crops[d.page]))
 	}
 	return out, nil
 }

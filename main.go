@@ -21,7 +21,10 @@ import (
 	"time"
 )
 
-const maxUpload = 40 << 20
+const (
+	maxUpload  = 40 << 20
+	maxUploads = 2 // uploads being received at once
+)
 
 //go:embed web/index.html
 var webFS embed.FS
@@ -56,7 +59,7 @@ func main() {
 		}
 		go serve(ctx, "printer (LAN)", printer, lan, port)
 		if webIface != "" && webIface != lan {
-			go serve(ctx, "printer (tailnet)", printer, webIface, port)
+			go serve(ctx, "printer (listen interface)", printer, webIface, port)
 		}
 		go advertise(ctx, printer, lan, port)
 	}
@@ -118,7 +121,7 @@ func envOr(key, fallback string) string {
 }
 
 // listen binds only to the addresses of the named interface, waiting for it to
-// come up: at boot, Docker is often ready before Tailscale has an address.
+// come up: at boot, Docker is often ready before a VPN interface has an address.
 // With no interface name it binds to loopback.
 func listen(ctx context.Context, iface, port string) ([]net.Listener, error) {
 	if iface == "" {
@@ -184,22 +187,28 @@ func newHandler(conv *Converter) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
+	uploads := make(chan struct{}, maxUploads)
 	mux.HandleFunc("POST /convert", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
-		file, header, err := r.FormFile("label")
-		if err != nil {
-			var tooBig *http.MaxBytesError
-			if errors.As(err, &tooBig) {
-				http.Error(w, "That file is larger than 40 MB.", http.StatusRequestEntityTooLarge)
-				return
-			}
-			http.Error(w, "Choose an image or PDF to convert.", http.StatusBadRequest)
+		// Wait for a turn before reading, which bounds the memory held by
+		// uploads in flight.
+		select {
+		case uploads <- struct{}{}:
+			defer func() { <-uploads }()
+		case <-r.Context().Done():
 			return
 		}
-		defer file.Close()
-		data, err := io.ReadAll(file)
+		r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
+		data, filename, err := readUpload(r)
 		if err != nil {
-			http.Error(w, "The upload was interrupted. Try again.", http.StatusBadRequest)
+			var tooBig *http.MaxBytesError
+			switch {
+			case errors.As(err, &tooBig):
+				http.Error(w, "That file is larger than 40 MB.", http.StatusRequestEntityTooLarge)
+			case errors.Is(err, errNoUpload):
+				http.Error(w, "Choose an image or PDF to convert.", http.StatusBadRequest)
+			default:
+				http.Error(w, "The upload was interrupted. Try again.", http.StatusBadRequest)
+			}
 			return
 		}
 
@@ -220,12 +229,43 @@ func newHandler(conv *Converter) http.Handler {
 		h := w.Header()
 		h.Set("Content-Type", "application/pdf")
 		h.Set("Content-Length", strconv.Itoa(len(pdf)))
-		h.Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": outputName(header.Filename)}))
+		h.Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": outputName(filename)}))
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Label-Pages", strconv.Itoa(pages))
 		_, _ = w.Write(pdf)
 	})
 	return mux
+}
+
+var errNoUpload = errors.New("no label field")
+
+// readUpload returns the "label" file of a multipart form. It streams the
+// form, so the file is held once and nothing is written to disk.
+func readUpload(r *http.Request) (data []byte, filename string, err error) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return nil, "", errNoUpload
+	}
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			return nil, "", errNoUpload
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if part.FormName() != "label" {
+			continue
+		}
+		data, err := io.ReadAll(part)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(data) == 0 {
+			return nil, "", errNoUpload
+		}
+		return data, part.FileName(), nil
+	}
 }
 
 func outputName(in string) string {

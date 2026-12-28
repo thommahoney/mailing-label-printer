@@ -21,7 +21,9 @@ import (
 
 const (
 	ippPath        = "/ipp/print"
-	maxJobSize     = 100 << 20
+	maxJobSize     = 40 << 20
+	maxAttributes  = 1 << 20 // bytes of IPP attributes in one request
+	maxIntake      = 2       // documents being received at once
 	maxPendingJobs = 10
 	maxJobHistory  = 50
 	retryFor       = 10 * time.Minute
@@ -62,6 +64,7 @@ type Printer struct {
 	fwd        *Forwarder
 	started    time.Time
 	queue      chan *job
+	intake     chan struct{}
 
 	mu     sync.Mutex
 	jobs   []*job
@@ -88,7 +91,7 @@ func NewPrinter(name string, conv *Converter, fwd *Forwarder) *Printer {
 	return &Printer{
 		name: name, conv: conv, fwd: fwd, started: time.Now(), nextID: 1, seen: map[string]bool{},
 		uuid:  fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16]),
-		queue: make(chan *job, maxPendingJobs+1),
+		queue: make(chan *job, maxPendingJobs+1), intake: make(chan struct{}, maxIntake),
 	}
 }
 
@@ -183,7 +186,7 @@ func (p *Printer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJobSize)
 	var req goipp.Message
-	if err := req.Decode(r.Body); err != nil {
+	if err := req.Decode(&io.LimitedReader{R: r.Body, N: maxAttributes}); err != nil {
 		http.Error(w, "malformed IPP request", http.StatusBadRequest)
 		return
 	}
@@ -266,7 +269,14 @@ func (p *Printer) dispatch(req *goipp.Message, r *http.Request, res *goipp.Messa
 		}
 		var data []byte
 		if goipp.Op(req.Code) == goipp.OpPrintJob {
-			var err error
+			if p.full() {
+				return errBusy
+			}
+			release, err := p.admit(r.Context())
+			if err != nil {
+				return err
+			}
+			defer release()
 			if data, err = readDocument(r); err != nil {
 				return err
 			}
@@ -289,6 +299,11 @@ func (p *Printer) dispatch(req *goipp.Message, r *http.Request, res *goipp.Messa
 		if err != nil {
 			return err
 		}
+		release, err := p.admit(r.Context())
+		if err != nil {
+			return err
+		}
+		defer release()
 		data, err := readDocumentOrEmpty(r)
 		if err != nil {
 			return err
@@ -382,6 +397,33 @@ func readDocumentOrEmpty(r *http.Request) ([]byte, error) {
 	return data, nil
 }
 
+var errBusy = ippError{goipp.StatusErrorBusy, "too many jobs are waiting"}
+
+// full reports whether the queue has no room, so a document that would be
+// refused isn't read into memory first.
+func (p *Printer) full() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	active := 0
+	for _, j := range p.jobs {
+		if !j.done() {
+			active++
+		}
+	}
+	return active >= maxPendingJobs
+}
+
+// admit waits for a turn to receive a document, which bounds the memory held
+// by uploads in flight.
+func (p *Printer) admit(ctx context.Context) (release func(), err error) {
+	select {
+	case p.intake <- struct{}{}:
+		return func() { <-p.intake }, nil
+	case <-ctx.Done():
+		return nil, errBusy
+	}
+}
+
 func (p *Printer) addJob(op, template goipp.Attributes, data []byte) (*job, error) {
 	copies := 1
 	if v, ok := integer(template, "copies"); ok {
@@ -411,7 +453,7 @@ func (p *Printer) addJob(op, template goipp.Attributes, data []byte) (*job, erro
 		}
 	}
 	if active >= maxPendingJobs {
-		return nil, ippError{goipp.StatusErrorBusy, "too many jobs are waiting"}
+		return nil, errBusy
 	}
 	j := &job{
 		id: p.nextID, copies: copies, name: name, user: user, format: str(op, "document-format"),

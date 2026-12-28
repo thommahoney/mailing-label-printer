@@ -4,13 +4,13 @@ services:
     image: mailing-label-printer
     restart: unless-stopped
     # Host networking lets the app bind to chosen interfaces only, wait for
-    # Tailscale at boot, and announce the printer on the LAN.
+    # them to come up at boot, and announce the printer on the LAN.
     network_mode: host
     environment:
-      LISTEN_INTERFACE: ${LISTEN_INTERFACE:-tailscale0}
+      LISTEN_INTERFACE: ${LISTEN_INTERFACE:-}
       PORT: ${PORT:-8090}
       PRINTER_URI: ${PRINTER_URI:-}
-      PRINTER_TRAY: ${PRINTER_TRAY:-by-pass-tray}
+      PRINTER_TRAY: ${PRINTER_TRAY:-auto}
       PRINTER_MEDIA_TYPE: ${PRINTER_MEDIA_TYPE:-labels}
       PRINTER_NAME: ${PRINTER_NAME:-Label Printer}
       IPP_PORT: ${IPP_PORT:-8631}
@@ -19,3 +19,4 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 1500m
+    pids_limit: 256

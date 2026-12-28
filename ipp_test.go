@@ -131,7 +131,7 @@ func TestPrinter(t *testing.T) {
 	defer conv.Close()
 
 	got := make(chan received, 5)
-	brother := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rec received
 		if err := rec.msg.Decode(r.Body); err != nil {
 			t.Error(err)
@@ -140,9 +140,9 @@ func TestPrinter(t *testing.T) {
 		got <- rec
 		_ = goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, 1).Encode(w)
 	}))
-	defer brother.Close()
+	defer upstream.Close()
 
-	fwd, err := NewForwarder(strings.Replace(brother.URL, "http", "ipp", 1)+"/ipp/print", "by-pass-tray", "labels")
+	fwd, err := NewForwarder(strings.Replace(upstream.URL, "http", "ipp", 1)+"/ipp/print", "by-pass-tray", "labels")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestPrinter(t *testing.T) {
 	}
 
 	// With the printer offline the job waits, and can be cancelled.
-	brother.Close()
+	upstream.Close()
 	m = ippCall(t, front.URL, goipp.OpPrintJob, doc)
 	id, _ = integer(m.Job, "job-id")
 	for range 200 {

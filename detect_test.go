@@ -86,7 +86,8 @@ func (s sheet) paragraph(x, y float64, lines int) {
 	}
 }
 
-const tracking = "9400111899223197428490"
+// An invented number with a valid check digit.
+const tracking = "9400123456789012345674"
 
 // label draws a 4x6 portrait label and returns its true extent.
 func (s sheet) label(x, y float64, framed bool) image.Rectangle {

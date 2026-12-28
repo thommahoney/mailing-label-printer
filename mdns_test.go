@@ -8,7 +8,7 @@ import (
 )
 
 func TestResponder(t *testing.T) {
-	r := newResponder("Tom's Label Printer (2.0)", "mailing-label-printer", "_ipp._tcp", "_universal", 8631, []string{"rp=ipp/print"},
+	r := newResponder("Example's Label Printer (2.0)", "mailing-label-printer", "_ipp._tcp", "_universal", 8631, []string{"rp=ipp/print"},
 		func() []net.IP { return []net.IP{net.IPv4(192, 0, 2, 1)} })
 	for _, c := range []struct {
 		name   string

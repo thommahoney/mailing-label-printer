@@ -1,1 +1,17 @@
 .env
+
+# The built binary.
+/mailing-label-printer
+
+# Labels hold real names and addresses, so keep stray files out of the repo.
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.tif
+*.tiff
+*.bmp
+*.urf
+*.pwg

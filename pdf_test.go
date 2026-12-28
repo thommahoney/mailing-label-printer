@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"testing"
+	"time"
 
 	"github.com/klippa-app/go-pdfium/requests"
 )
@@ -79,5 +80,24 @@ func TestPagesAndErrors(t *testing.T) {
 		if _, _, err := conv.Convert(ctx, in); !errors.As(err, &ue) {
 			t.Errorf("%s: got %v, want a user-facing error", name, err)
 		}
+	}
+}
+
+// A conversion that is cut off must not leave the PDF engine unusable.
+func TestInterruptedConversionRecovers(t *testing.T) {
+	conv, err := NewConverter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conv.Close()
+	page, _ := cases()[0].build(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, _, err := conv.Convert(ctx, pdfPages(t, 0, page, page, page, page)); err == nil {
+		t.Fatal("a conversion outlived its context")
+	}
+	if _, n, err := conv.Convert(context.Background(), pdfPage(t, page)); err != nil || n != 1 {
+		t.Fatalf("after an interrupted conversion: pages=%d err=%v", n, err)
 	}
 }

@@ -20,6 +20,9 @@ import (
 	"github.com/klippa-app/go-pdfium/references"
 	"github.com/klippa-app/go-pdfium/requests"
 	"github.com/klippa-app/go-pdfium/webassembly"
+	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
@@ -27,9 +30,13 @@ import (
 
 const (
 	maxPages    = 20
-	maxPixels   = 80_000_000
+	maxPixels   = 50_000_000 // per image or raster page
 	analysisDPI = 200
 	outputDPI   = 600
+
+	// convertTimeout bounds one conversion, so a file that makes the PDF
+	// engine spin can't block every later job.
+	convertTimeout = 2 * time.Minute
 )
 
 // userError is a problem with the upload that is safe and useful to show.
@@ -46,7 +53,14 @@ type Converter struct {
 }
 
 func NewConverter() (*Converter, error) {
-	pool, err := webassembly.Init(webassembly.Config{MinIdle: 0, MaxIdle: 1, MaxTotal: 1})
+	pool, err := webassembly.Init(webassembly.Config{
+		MinIdle: 0, MaxIdle: 1, MaxTotal: 1,
+		// Exception handling is what the bundled engine needs; closing on
+		// context done is what lets Kill interrupt a stuck render.
+		RuntimeConfig: wazero.NewRuntimeConfig().
+			WithCoreFeatures(api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling).
+			WithCloseOnContextDone(true),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -63,6 +77,9 @@ func (c *Converter) Convert(ctx context.Context, data []byte) ([]byte, int, erro
 	case <-ctx.Done():
 		return nil, 0, ctx.Err()
 	}
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, convertTimeout)
+	defer cancel()
 
 	var labels []*image.Gray
 	var err error
@@ -74,6 +91,9 @@ func (c *Converter) Convert(ctx context.Context, data []byte) ([]byte, int, erro
 		labels, err = labelsFromImage(data)
 	}
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+			return nil, 0, userError("That file took too long to process.")
+		}
 		return nil, 0, err
 	}
 	for i := range labels {
@@ -108,7 +128,14 @@ func (c *Converter) labelsFromPDF(ctx context.Context, data []byte) ([]*image.Gr
 	if err != nil {
 		return nil, fmt.Errorf("pdf engine: %w", err)
 	}
-	defer inst.Close()
+	// The engine's calls can't be interrupted, so when ctx ends the instance
+	// is killed and the pool makes a new one for the next job.
+	stop := context.AfterFunc(ctx, func() { _ = inst.Kill() })
+	defer func() {
+		if stop() {
+			_ = inst.Close()
+		}
+	}()
 
 	doc, err := inst.OpenDocument(&requests.OpenDocument{File: &data})
 	if err != nil {
