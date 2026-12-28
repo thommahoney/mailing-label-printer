@@ -3,9 +3,9 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /label2pdf .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /mailing-label-printer .
 
 FROM scratch
-COPY --from=build /label2pdf /label2pdf
+COPY --from=build /mailing-label-printer /mailing-label-printer
 USER 65532:65532
-ENTRYPOINT ["/label2pdf"]
+ENTRYPOINT ["/mailing-label-printer"]

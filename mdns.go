@@ -255,7 +255,7 @@ func advertise(ctx context.Context, p *Printer, iface, port string) {
 		"Color=F", "Duplex=F", "Copies=T", "kind=document,label", "PaperMax=legal-A4", "priority=50",
 	}
 	// The _universal subtype is what iPhones and iPads look for.
-	r := newResponder(p.name, "label2pdf", "_ipp._tcp", "_universal", uint16(n), txt, func() []net.IP {
+	r := newResponder(p.name, "mailing-label-printer", "_ipp._tcp", "_universal", uint16(n), txt, func() []net.IP {
 		var ips []net.IP
 		for _, h := range interfaceHosts(iface) {
 			if ip := net.ParseIP(h).To4(); ip != nil {

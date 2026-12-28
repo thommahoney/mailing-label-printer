@@ -1,4 +1,4 @@
-# label2pdf
+# mailing-label-printer
 
 Finds the mailing label in an image or PDF, drops any surrounding text, and puts
 it on the bottom half of a US Letter page for 2-up (8.5 x 5.5) label sheets.

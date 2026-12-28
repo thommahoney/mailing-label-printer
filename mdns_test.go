@@ -8,7 +8,7 @@ import (
 )
 
 func TestResponder(t *testing.T) {
-	r := newResponder("Tom's Label Printer (2.0)", "label2pdf", "_ipp._tcp", "_universal", 8631, []string{"rp=ipp/print"},
+	r := newResponder("Tom's Label Printer (2.0)", "mailing-label-printer", "_ipp._tcp", "_universal", 8631, []string{"rp=ipp/print"},
 		func() []net.IP { return []net.IP{net.IPv4(192, 0, 2, 1)} })
 	for _, c := range []struct {
 		name   string
@@ -20,9 +20,9 @@ func TestResponder(t *testing.T) {
 		{"_services._dns-sd._udp.local.", dns.TypePTR, dns.TypePTR},
 		{r.instance, dns.TypeSRV, dns.TypeSRV},
 		{r.instance, dns.TypeTXT, dns.TypeTXT},
-		{"label2pdf.local.", dns.TypeA, dns.TypeA},
-		{"LABEL2PDF.local.", dns.TypeA, dns.TypeA},
-		{"label2pdf.local.", dns.TypeAAAA, dns.TypeNSEC},
+		{"mailing-label-printer.local.", dns.TypeA, dns.TypeA},
+		{"MAILING-LABEL-PRINTER.local.", dns.TypeA, dns.TypeA},
+		{"mailing-label-printer.local.", dns.TypeAAAA, dns.TypeNSEC},
 		{"other.local.", dns.TypeA, 0},
 		{"_http._tcp.local.", dns.TypePTR, 0},
 	} {

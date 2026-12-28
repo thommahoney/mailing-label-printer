@@ -1,4 +1,4 @@
-// Command label2pdf serves a small web page that turns a mailing label (image
+// Command mailing-label-printer serves a small web page that turns a mailing label (image
 // or PDF) into a US Letter PDF with the label filling the bottom half.
 package main
 

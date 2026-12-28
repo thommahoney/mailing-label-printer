@@ -1,7 +1,7 @@
 services:
-  label2pdf:
+  mailing-label-printer:
     build: .
-    image: label2pdf
+    image: mailing-label-printer
     restart: unless-stopped
     # Host networking lets the app bind to chosen interfaces only, wait for
     # Tailscale at boot, and announce the printer on the LAN.

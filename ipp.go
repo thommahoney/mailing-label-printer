@@ -83,7 +83,7 @@ func (p *Printer) firstContact(host string) bool {
 func NewPrinter(name string, conv *Converter, fwd *Forwarder) *Printer {
 	// The UUID must survive restarts or clients see a new printer each time.
 	host, _ := os.Hostname()
-	h := sha1.Sum([]byte("label2pdf/" + host + "/" + name))
+	h := sha1.Sum([]byte("mailing-label-printer/" + host + "/" + name))
 	h[6], h[8] = h[6]&0x0f|0x50, h[8]&0x3f|0x80
 	return &Printer{
 		name: name, conv: conv, fwd: fwd, started: time.Now(), nextID: 1, seen: map[string]bool{},
@@ -642,8 +642,8 @@ func (p *Printer) attributes(uri string) goipp.Attributes {
 		attr("printer-dns-sd-name", goipp.TagName, p.name),
 		attr("printer-info", text, p.name),
 		attr("printer-location", text, ""),
-		attr("printer-make-and-model", text, "label2pdf Label Printer"),
-		attr("printer-device-id", text, "MFG:label2pdf;MDL:Label Printer;CMD:PDF,URF,PWGRaster,JPEG,PNG;"),
+		attr("printer-make-and-model", text, "Mailing Label Printer"),
+		attr("printer-device-id", text, "MFG:mailing-label-printer;MDL:Mailing Label Printer;CMD:PDF,URF,PWGRaster,JPEG,PNG;"),
 		attr("printer-uuid", goipp.TagURI, "urn:uuid:"+p.uuid),
 		attr("printer-more-info", goipp.TagURI, "http"+strings.TrimPrefix(strings.TrimSuffix(uri, ippPath), "ipp")+"/"),
 		attr("printer-geo-location", goipp.TagURI, "geo:0,0"),

@@ -1,4 +1,4 @@
-module label2pdf
+module mailing-label-printer
 
 go 1.27.5
 
