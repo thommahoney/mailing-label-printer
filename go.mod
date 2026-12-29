@@ -7,7 +7,7 @@ require (
 	github.com/klippa-app/go-pdfium v1.22.0
 	github.com/libp2p/zeroconf/v2 v2.2.0
 	github.com/makiuchi-d/gozxing v0.1.1
-	github.com/miekg/dns v1.1.43
+	github.com/miekg/dns v1.1.74
 	github.com/tetratelabs/wazero v1.12.0
 	golang.org/x/image v0.49.0
 	golang.org/x/net v0.64.0
