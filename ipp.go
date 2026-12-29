@@ -22,10 +22,13 @@ import (
 const (
 	ippPath        = "/ipp/print"
 	maxJobSize     = 40 << 20
-	maxAttributes  = 1 << 20 // bytes of IPP attributes in one request
-	maxIntake      = 2       // documents being received at once
+	maxAttributes  = 64 << 10 // bytes of IPP attributes in one request
+	maxIntake      = 2        // documents being received at once
+	intakeWait     = 30 * time.Second
 	maxPendingJobs = 10
 	maxJobHistory  = 50
+	maxCopies      = 10
+	heldFor        = 5 * time.Minute // a created job waits this long for its document
 	retryFor       = 10 * time.Minute
 	urfSupport     = "V1.4,CP99,W8,SRGB24,RS300-600,IS1,MT1-5,OB10,PQ4,DM1"
 )
@@ -63,7 +66,7 @@ type Printer struct {
 	conv       *Converter
 	fwd        *Forwarder
 	started    time.Time
-	queue      chan *job
+	wake       chan struct{} // tells Run that a job became pending
 	intake     chan struct{}
 
 	mu     sync.Mutex
@@ -90,21 +93,35 @@ func NewPrinter(name string, conv *Converter, fwd *Forwarder) *Printer {
 	h[6], h[8] = h[6]&0x0f|0x50, h[8]&0x3f|0x80
 	return &Printer{
 		name: name, conv: conv, fwd: fwd, started: time.Now(), nextID: 1, seen: map[string]bool{},
-		uuid:  fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16]),
-		queue: make(chan *job, maxPendingJobs+1), intake: make(chan struct{}, maxIntake),
+		uuid: fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16]),
+		wake: make(chan struct{}, 1), intake: make(chan struct{}, maxIntake),
 	}
 }
 
 // Run processes jobs in order until ctx ends.
 func (p *Printer) Run(ctx context.Context) {
-	for {
+	for ctx.Err() == nil {
+		if j := p.next(); j != nil {
+			p.process(ctx, j)
+			continue
+		}
 		select {
 		case <-ctx.Done():
-			return
-		case j := <-p.queue:
-			p.process(ctx, j)
+		case <-p.wake:
 		}
 	}
+}
+
+// next returns the oldest job that is ready to print, or nil.
+func (p *Printer) next() *job {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, j := range p.jobs {
+		if j.state == jobPending {
+			return j
+		}
+	}
+	return nil
 }
 
 func (p *Printer) process(ctx context.Context, j *job) {
@@ -190,7 +207,7 @@ func (p *Printer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "malformed IPP request", http.StatusBadRequest)
 		return
 	}
-	res := p.handle(&req, r)
+	res := p.handle(&req, w, r)
 	if status := goipp.Status(res.Code); status >= 0x0400 {
 		log.Printf("ipp: %s from %s: %s", goipp.Op(req.Code), r.RemoteAddr, status)
 	}
@@ -209,7 +226,7 @@ type ippError struct {
 
 func (e ippError) Error() string { return e.msg }
 
-func (p *Printer) handle(req *goipp.Message, r *http.Request) *goipp.Message {
+func (p *Printer) handle(req *goipp.Message, w http.ResponseWriter, r *http.Request) *goipp.Message {
 	version := req.Version
 	if m := version.Major(); m != 1 && m != 2 {
 		version = goipp.DefaultVersion
@@ -217,7 +234,7 @@ func (p *Printer) handle(req *goipp.Message, r *http.Request) *goipp.Message {
 	res := goipp.NewResponse(version, goipp.StatusOk, req.RequestID)
 	res.Operation.Add(charsetAttr)
 	res.Operation.Add(languageAttr)
-	if err := p.dispatch(req, r, res); err != nil {
+	if err := p.dispatch(req, w, r, res); err != nil {
 		var ie ippError
 		if !errors.As(err, &ie) {
 			ie = ippError{goipp.StatusErrorInternal, "internal error"}
@@ -229,7 +246,7 @@ func (p *Printer) handle(req *goipp.Message, r *http.Request) *goipp.Message {
 	return res
 }
 
-func (p *Printer) dispatch(req *goipp.Message, r *http.Request, res *goipp.Message) error {
+func (p *Printer) dispatch(req *goipp.Message, w http.ResponseWriter, r *http.Request, res *goipp.Message) error {
 	op := req.Operation
 	if m := req.Version.Major(); m != 1 && m != 2 {
 		return ippError{goipp.StatusErrorVersionNotSupported, "unsupported IPP version"}
@@ -272,7 +289,7 @@ func (p *Printer) dispatch(req *goipp.Message, r *http.Request, res *goipp.Messa
 			if p.full() {
 				return errBusy
 			}
-			release, err := p.admit(r.Context())
+			release, err := p.admit(w, r)
 			if err != nil {
 				return err
 			}
@@ -299,7 +316,7 @@ func (p *Printer) dispatch(req *goipp.Message, r *http.Request, res *goipp.Messa
 		if err != nil {
 			return err
 		}
-		release, err := p.admit(r.Context())
+		release, err := p.admit(w, r)
 		if err != nil {
 			return err
 		}
@@ -404,22 +421,37 @@ var errBusy = ippError{goipp.StatusErrorBusy, "too many jobs are waiting"}
 func (p *Printer) full() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	active := 0
+	return p.active() >= maxPendingJobs
+}
+
+// active counts unfinished jobs, after giving up on those whose document
+// never came. It needs p.mu.
+func (p *Printer) active() int {
+	n := 0
 	for _, j := range p.jobs {
+		if j.state == jobHeld && time.Since(j.created) > heldFor {
+			p.setState(j, jobAborted, "aborted-by-system", "No document was sent.")
+		}
 		if !j.done() {
-			active++
+			n++
 		}
 	}
-	return active >= maxPendingJobs
+	return n
 }
 
 // admit waits for a turn to receive a document, which bounds the memory held
-// by uploads in flight.
-func (p *Printer) admit(ctx context.Context) (release func(), err error) {
+// by uploads in flight. The wait is short, because a waiting request holds
+// memory too, and it doesn't count against the time allowed for the upload.
+func (p *Printer) admit(w http.ResponseWriter, r *http.Request) (release func(), err error) {
 	select {
 	case p.intake <- struct{}{}:
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
+		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 		return func() { <-p.intake }, nil
-	case <-ctx.Done():
+	case <-r.Context().Done():
+		return nil, errBusy
+	case <-time.After(intakeWait):
 		return nil, errBusy
 	}
 }
@@ -427,7 +459,7 @@ func (p *Printer) admit(ctx context.Context) (release func(), err error) {
 func (p *Printer) addJob(op, template goipp.Attributes, data []byte) (*job, error) {
 	copies := 1
 	if v, ok := integer(template, "copies"); ok {
-		copies = min(max(v, 1), 99)
+		copies = min(max(v, 1), maxCopies)
 	}
 	name := str(op, "job-name")
 	if name == "" {
@@ -443,16 +475,7 @@ func (p *Printer) addJob(op, template goipp.Attributes, data []byte) (*job, erro
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	active := 0
-	for _, j := range p.jobs {
-		if j.state == jobHeld && time.Since(j.created) > 5*time.Minute {
-			p.setState(j, jobAborted, "aborted-by-system", "No document was sent.")
-		}
-		if !j.done() {
-			active++
-		}
-	}
-	if active >= maxPendingJobs {
+	if p.active() >= maxPendingJobs {
 		return nil, errBusy
 	}
 	j := &job{
@@ -475,11 +498,14 @@ func (p *Printer) addJob(op, template goipp.Attributes, data []byte) (*job, erro
 	return j, nil
 }
 
-// enqueue needs p.mu. The channel has room for every active job.
+// enqueue needs p.mu. It must not block: Run needs p.mu to take the job.
 func (p *Printer) enqueue(j *job, data []byte) {
 	j.data = data
 	p.setState(j, jobPending, "none", "")
-	p.queue <- j
+	select {
+	case p.wake <- struct{}{}:
+	default: // Run already has a wake-up waiting
+	}
 }
 
 func (p *Printer) attach(j *job, op goipp.Attributes, data []byte) error {
@@ -744,7 +770,7 @@ func (p *Printer) attributes(uri string) goipp.Attributes {
 		yes("preferred-attributes-supported", false),
 
 		ints("copies-default", num, 1),
-		rng("copies-supported", 1, 99),
+		rng("copies-supported", 1, maxCopies),
 		attr("media-default", kw, names[0]),
 		attr("media-ready", kw, names[0]),
 		attr("media-supported", kw, names...),

@@ -14,7 +14,118 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OpenPrinting/goipp"
 )
+
+func status(m *goipp.Message) goipp.Status { return goipp.Status(m.Code) }
+
+// A full queue refuses documents, and jobs whose document never came must
+// not keep it full.
+func TestQueueLimit(t *testing.T) {
+	p := NewPrinter("Test", nil, nil)
+	front := httptest.NewServer(p)
+	defer front.Close()
+	doc := []byte("%PDF-1.4 stand-in")
+
+	for i := range maxPendingJobs {
+		if m := ippCall(t, front.URL, goipp.OpCreateJob, nil); status(m) != goipp.StatusOk {
+			t.Fatalf("create %d: %s", i, status(m))
+		}
+	}
+	if m := ippCall(t, front.URL, goipp.OpPrintJob, doc); status(m) != goipp.StatusErrorBusy {
+		t.Errorf("print into a full queue: %s, want busy", status(m))
+	}
+	if m := ippCall(t, front.URL, goipp.OpCreateJob, nil); status(m) != goipp.StatusErrorBusy {
+		t.Errorf("create in a full queue: %s, want busy", status(m))
+	}
+
+	p.mu.Lock()
+	for _, j := range p.jobs {
+		j.created = time.Now().Add(-heldFor - time.Minute)
+	}
+	p.mu.Unlock()
+	if m := ippCall(t, front.URL, goipp.OpPrintJob, doc); status(m) != goipp.StatusOk {
+		t.Errorf("print after the held jobs expired: %s", status(m))
+	}
+}
+
+// Cancelled jobs must not use up room that later jobs need: this sequence
+// once left the printer waiting on itself for ever.
+func TestPrintCancelPrint(t *testing.T) {
+	p := NewPrinter("Test", nil, nil) // nothing takes jobs off the queue
+	front := httptest.NewServer(p)
+	defer front.Close()
+	doc := []byte("%PDF-1.4 stand-in")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for round := range 3 {
+			var ids []int
+			for i := range maxPendingJobs {
+				m := ippCall(t, front.URL, goipp.OpPrintJob, doc)
+				if status(m) != goipp.StatusOk {
+					t.Errorf("round %d, print %d: %s", round, i, status(m))
+					return
+				}
+				id, _ := integer(m.Job, "job-id")
+				ids = append(ids, id)
+			}
+			for _, id := range ids {
+				if m := ippCall(t, front.URL, goipp.OpCancelJob, nil, ints("job-id", goipp.TagInteger, id)); status(m) != goipp.StatusOk {
+					t.Errorf("cancel %d: %s", id, status(m))
+				}
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the printer stopped answering")
+	}
+	if p.next() != nil {
+		t.Error("a cancelled job is still waiting to print")
+	}
+}
+
+func TestCopiesAreCapped(t *testing.T) {
+	p := NewPrinter("Test", nil, nil)
+	front := httptest.NewServer(p)
+	defer front.Close()
+	m := ippCall(t, front.URL, goipp.OpCreateJob, nil, ints("copies", goipp.TagInteger, 99))
+	id, _ := integer(m.Job, "job-id")
+	m = ippCall(t, front.URL, goipp.OpGetJobAttributes, nil, ints("job-id", goipp.TagInteger, id))
+	if n, _ := integer(m.Job, "copies"); n != maxCopies {
+		t.Errorf("copies = %d, want %d", n, maxCopies)
+	}
+}
+
+func TestAttributeLimit(t *testing.T) {
+	p := NewPrinter("Test", nil, nil)
+	front := httptest.NewServer(p)
+	defer front.Close()
+
+	req := goipp.NewRequest(goipp.DefaultVersion, goipp.OpGetPrinterAttributes, 7)
+	req.Operation.Add(charsetAttr)
+	req.Operation.Add(languageAttr)
+	req.Operation.Add(attr("printer-uri", goipp.TagURI, "ipp://test/ipp/print"))
+	for range maxAttributes/1000 + 1 {
+		req.Operation.Add(attr("padding", goipp.TagText, strings.Repeat("x", 1000)))
+	}
+	body, err := req.EncodeBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.Post(front.URL+ippPath, goipp.ContentType, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Errorf("oversized attributes: status %d, want 400", res.StatusCode)
+	}
+}
 
 // Only maxUploads uploads are read at once; the next waits its turn.
 func TestUploadSlots(t *testing.T) {
