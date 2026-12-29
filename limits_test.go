@@ -317,6 +317,7 @@ func TestLongNamesAreCut(t *testing.T) {
 	for in, want := range map[string]string{
 		strings.Repeat("\x80", 300):       "\uFFFD", // a run of bad bytes becomes one mark
 		"a\xffb":                          "a\uFFFDb",
+		"a\x1b[2J\x00b\r\nc\x7f\u0085":    "a [2J b  c  ",
 		strings.Repeat("a", 254) + "é":    strings.Repeat("a", 254),
 		strings.Repeat("a", 253) + "é":    strings.Repeat("a", 253) + "é",
 		strings.Repeat("a", maxName+1000): strings.Repeat("a", maxName),
@@ -327,7 +328,7 @@ func TestLongNamesAreCut(t *testing.T) {
 	}
 	// A refusal that quotes the client stays small enough to encode.
 	m = ippCall(t, front.URL, goipp.OpValidateJob, nil, attr("document-format", goipp.TagMimeType, strings.Repeat("x", 32000)))
-	if status(m) != goipp.StatusErrorDocumentFormatNotSupported || len(str(m.Operation, "status-message")) > 300 {
+	if status(m) != goipp.StatusErrorDocumentFormatNotSupported || len(str(m.Operation, "status-message")) > maxName {
 		t.Errorf("long document-format: %s with a %d-byte message", status(m), len(str(m.Operation, "status-message")))
 	}
 

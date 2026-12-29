@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/OpenPrinting/goipp"
@@ -401,7 +402,7 @@ func (p *Printer) dispatch(req *goipp.Message, w http.ResponseWriter, r *http.Re
 
 func checkDocument(op goipp.Attributes) error {
 	if f := str(op, "document-format"); f != "" && !slices.Contains(documentFormats, strings.ToLower(f)) {
-		return ippError{goipp.StatusErrorDocumentFormatNotSupported, "unsupported document format " + clip(f)}
+		return ippError{goipp.StatusErrorDocumentFormatNotSupported, clip("unsupported document format " + f)}
 	}
 	if c := str(op, "compression"); c != "" && c != "none" {
 		return ippError{goipp.StatusErrorCompressionNotSupported, "unsupported compression"}
@@ -572,11 +573,16 @@ func userOf(op goipp.Attributes) string {
 	return "anonymous"
 }
 
-// clip makes a client's text valid UTF-8 and shortens it to what IPP allows
-// for a name, without splitting a character. Names are kept, logged, listed
-// and sent on to the printer.
+// clip makes a client's text valid UTF-8 with no control characters, and
+// shortens it to what IPP allows for a name, without splitting a character.
+// Names are kept, logged, listed and sent on to the printer.
 func clip(s string) string {
-	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(s, "\uFFFD"))
 	if len(s) <= maxName {
 		return s
 	}
