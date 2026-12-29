@@ -551,16 +551,23 @@ func TestServeStartup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := serveOn(ctx, "test", ok, func() []string { return []string{"127.0.0.1"} }, port, time.Hour); err == nil {
+	// Each of these should return at once. The time limit is for when one
+	// doesn't: it then fails here and not by hanging the whole run.
+	start := func(hosts []string, port string) error {
+		limited, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		return serveOn(limited, "test", ok, func() []string { return hosts }, port, time.Hour)
+	}
+	if err := start([]string{"127.0.0.1"}, port); err == nil {
 		t.Error("a port in use was not reported")
 	}
 	// The port being in use on any address is reported, even when another
 	// address could be bound.
-	if err := serveOn(ctx, "test", ok, func() []string { return []string{"127.0.0.2", "127.0.0.1"} }, port, time.Hour); !errors.Is(err, syscall.EADDRINUSE) {
+	if err := start([]string{"127.0.0.2", "127.0.0.1"}, port); !errors.Is(err, syscall.EADDRINUSE) {
 		t.Errorf("a port in use on one of two addresses: got %v", err)
 	}
 	// 192.0.2.1 is a documentation address that no interface here has.
-	if err := serveOn(ctx, "test", ok, func() []string { return []string{"192.0.2.1"} }, "0", time.Hour); err == nil {
+	if err := start([]string{"192.0.2.1"}, "0"); err == nil {
 		t.Error("having no usable address was not reported")
 	}
 	result := make(chan error, 1)
