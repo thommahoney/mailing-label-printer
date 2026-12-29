@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OpenPrinting/goipp"
 )
@@ -294,5 +295,132 @@ func TestConversionPanicIsContained(t *testing.T) {
 		if err == nil || errors.As(err, &ue) {
 			t.Fatalf("got %v, want an internal error", err)
 		}
+	}
+}
+
+func TestLongNamesAreCut(t *testing.T) {
+	p := NewPrinter("Test", nil, nil)
+	front := httptest.NewServer(p)
+	defer front.Close()
+	long := strings.Repeat("é", 5000)
+	m := ippCall(t, front.URL, goipp.OpCreateJob, nil,
+		attr("job-name", goipp.TagName, long), attr("requesting-user-name", goipp.TagName, long))
+	for _, name := range []string{"job-name", "job-originating-user-name"} {
+		got := str(m.Job, name)
+		if len(got) > maxName || len(got) < maxName-utf8.UTFMax || !utf8.ValidString(got) {
+			t.Errorf("%s is %d bytes (valid UTF-8: %v), want at most %d", name, len(got), utf8.ValidString(got), maxName)
+		}
+	}
+	for in, want := range map[string]string{
+		strings.Repeat("\x80", 300):       "\uFFFD", // a run of bad bytes becomes one mark
+		"a\xffb":                          "a\uFFFDb",
+		strings.Repeat("a", 254) + "é":    strings.Repeat("a", 254),
+		strings.Repeat("a", 253) + "é":    strings.Repeat("a", 253) + "é",
+		strings.Repeat("a", maxName+1000): strings.Repeat("a", maxName),
+	} {
+		if got := clip(in); got != want {
+			t.Errorf("clip(%.20q...) = %d bytes %.20q..., want %d bytes", in, len(got), got, len(want))
+		}
+	}
+	// A refusal that quotes the client stays small enough to encode.
+	m = ippCall(t, front.URL, goipp.OpValidateJob, nil, attr("document-format", goipp.TagMimeType, strings.Repeat("x", 32000)))
+	if status(m) != goipp.StatusErrorDocumentFormatNotSupported || len(str(m.Operation, "status-message")) > 300 {
+		t.Errorf("long document-format: %s with a %d-byte message", status(m), len(str(m.Operation, "status-message")))
+	}
+
+	// The owner can still find the job by the name they gave.
+	m = ippCall(t, front.URL, goipp.OpGetJobs, nil,
+		attr("requesting-user-name", goipp.TagName, long), goipp.MakeAttribute("my-jobs", goipp.TagBoolean, goipp.Boolean(true)))
+	if len(m.Groups) != 2 {
+		t.Errorf("my-jobs found %d groups, want the operation group and one job", len(m.Groups))
+	}
+
+	// Jobs sent without a user name belong to "anonymous", for listing and
+	// cancelling alike.
+	ippCall(t, front.URL, goipp.OpCreateJob, nil)
+	mine := goipp.MakeAttribute("my-jobs", goipp.TagBoolean, goipp.Boolean(true))
+	if m := ippCall(t, front.URL, goipp.OpGetJobs, nil, mine); len(m.Groups) != 2 {
+		t.Errorf("my-jobs without a name found %d groups, want the operation group and one job", len(m.Groups))
+	}
+	ippCall(t, front.URL, goipp.OpCancelMyJobs, nil)
+	if m := ippCall(t, front.URL, goipp.OpGetJobs, nil, mine); len(m.Groups) != 1 {
+		t.Errorf("Cancel-My-Jobs without a name left %d job(s)", len(m.Groups)-1)
+	}
+}
+
+// A document for a job that was cancelled, or that gave up waiting, is
+// refused as not possible. Expired jobs stop being listed as waiting.
+func TestLateDocument(t *testing.T) {
+	p := NewPrinter("Test", nil, nil)
+	front := httptest.NewServer(p)
+	defer front.Close()
+	last := goipp.MakeAttribute("last-document", goipp.TagBoolean, goipp.Boolean(true))
+	create := func() goipp.Attribute {
+		id, _ := integer(ippCall(t, front.URL, goipp.OpCreateJob, nil).Job, "job-id")
+		return ints("job-id", goipp.TagInteger, id)
+	}
+	doc := []byte("%PDF-1.4 stand-in")
+
+	// The refusal comes before the document is read, so it doesn't wait for
+	// a turn to upload: with every turn taken it would be "busy" instead.
+	cancelled := create()
+	ippCall(t, front.URL, goipp.OpCancelJob, nil, cancelled)
+	for range maxIntake {
+		p.intake <- struct{}{}
+	}
+	if m := ippCall(t, front.URL, goipp.OpSendDocument, doc, cancelled, last); status(m) != goipp.StatusErrorNotPossible {
+		t.Errorf("document for a cancelled job, uploads busy: %s, want not-possible", status(m))
+	}
+	for range maxIntake {
+		<-p.intake
+	}
+	if m := ippCall(t, front.URL, goipp.OpSendDocument, doc, cancelled, last); status(m) != goipp.StatusErrorNotPossible {
+		t.Errorf("document for a cancelled job: %s, want not-possible", status(m))
+	}
+
+	expired := create()
+	p.mu.Lock()
+	for _, j := range p.jobs {
+		j.created = time.Now().Add(-heldFor - time.Minute)
+	}
+	p.mu.Unlock()
+	m := ippCall(t, front.URL, goipp.OpGetJobAttributes, nil, expired)
+	if s, _ := integer(m.Job, "job-state"); s != jobAborted {
+		t.Errorf("expired job is in state %d, want %d", s, jobAborted)
+	}
+	m = ippCall(t, front.URL, goipp.OpGetPrinterAttributes, nil)
+	if n, _ := integer(m.Printer, "queued-job-count"); n != 0 {
+		t.Errorf("queued-job-count is %d, want 0", n)
+	}
+	if m := ippCall(t, front.URL, goipp.OpSendDocument, doc, expired, last); status(m) != goipp.StatusErrorNotPossible {
+		t.Errorf("document for an expired job: %s, want not-possible", status(m))
+	}
+
+	// A job doesn't expire while its document is arriving.
+	slow := create()
+	p.mu.Lock()
+	slowJob := p.jobs[len(p.jobs)-1]
+	p.mu.Unlock()
+	finished, err := p.receive(slowJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	slowJob.created = time.Now().Add(-heldFor - time.Minute)
+	p.mu.Unlock()
+	m = ippCall(t, front.URL, goipp.OpGetJobAttributes, nil, slow)
+	if s, _ := integer(m.Job, "job-state"); s != jobHeld {
+		t.Errorf("job expired while receiving: state %d, want %d", s, jobHeld)
+	}
+	finished()
+
+	// A job that has its document still accepts the empty one that closes it.
+	sent := create()
+	if m := ippCall(t, front.URL, goipp.OpSendDocument, doc, sent, goipp.MakeAttribute("last-document", goipp.TagBoolean, goipp.Boolean(false))); status(m) != goipp.StatusOk {
+		t.Fatalf("send: %s", status(m))
+	}
+	ippCall(t, front.URL, goipp.OpCancelJob, nil, sent)
+	if m := ippCall(t, front.URL, goipp.OpSendDocument, nil, sent, last); status(m) != goipp.StatusOk {
+		t.Errorf("closing a job that had its document: %s", status(m))
 	}
 }

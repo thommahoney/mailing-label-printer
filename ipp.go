@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OpenPrinting/goipp"
 )
@@ -28,6 +29,7 @@ const (
 	maxPendingJobs = 10
 	maxJobHistory  = 50
 	maxCopies      = 10
+	maxName        = 255             // bytes in a job or user name, as IPP allows
 	heldFor        = 5 * time.Minute // a created job waits this long for its document
 	retryFor       = 10 * time.Minute
 	urfSupport     = "V1.4,CP99,W8,SRGB24,RS300-600,IS1,MT1-5,OB10,PQ4,DM1"
@@ -56,6 +58,8 @@ type job struct {
 	data                   []byte
 	created, began, finish time.Time
 	cancel                 context.CancelFunc
+	hasDoc                 bool // its document arrived
+	receiving              int  // uploads of its document in progress
 }
 
 func (j *job) done() bool { return j.state >= jobCanceled }
@@ -264,6 +268,9 @@ func (p *Printer) dispatch(req *goipp.Message, w http.ResponseWriter, r *http.Re
 		return ippError{goipp.StatusErrorBadRequest, "no printer or job was named"}
 	}
 	uri := "ipp://" + r.Host + ippPath
+	p.mu.Lock()
+	p.active() // so no reply shows a job that has expired as still waiting
+	p.mu.Unlock()
 
 	switch goipp.Op(req.Code) {
 	case goipp.OpGetPrinterAttributes:
@@ -316,6 +323,12 @@ func (p *Printer) dispatch(req *goipp.Message, w http.ResponseWriter, r *http.Re
 		if err != nil {
 			return err
 		}
+		// Before the document is read: a job that has ended can't take one.
+		done, err := p.receive(j)
+		if err != nil {
+			return err
+		}
+		defer done()
 		release, err := p.admit(w, r)
 		if err != nil {
 			return err
@@ -354,7 +367,7 @@ func (p *Printer) dispatch(req *goipp.Message, w http.ResponseWriter, r *http.Re
 		return nil
 
 	case goipp.OpCancelMyJobs:
-		user := str(op, "requesting-user-name")
+		user := userOf(op)
 		p.mu.Lock()
 		jobs := slices.Clone(p.jobs)
 		p.mu.Unlock()
@@ -386,7 +399,7 @@ func (p *Printer) dispatch(req *goipp.Message, w http.ResponseWriter, r *http.Re
 
 func checkDocument(op goipp.Attributes) error {
 	if f := str(op, "document-format"); f != "" && !slices.Contains(documentFormats, strings.ToLower(f)) {
-		return ippError{goipp.StatusErrorDocumentFormatNotSupported, "unsupported document format " + f}
+		return ippError{goipp.StatusErrorDocumentFormatNotSupported, "unsupported document format " + clip(f)}
 	}
 	if c := str(op, "compression"); c != "" && c != "none" {
 		return ippError{goipp.StatusErrorCompressionNotSupported, "unsupported compression"}
@@ -429,7 +442,7 @@ func (p *Printer) full() bool {
 func (p *Printer) active() int {
 	n := 0
 	for _, j := range p.jobs {
-		if j.state == jobHeld && time.Since(j.created) > heldFor {
+		if j.state == jobHeld && j.receiving == 0 && time.Since(j.created) > heldFor {
 			p.setState(j, jobAborted, "aborted-by-system", "No document was sent.")
 		}
 		if !j.done() {
@@ -468,10 +481,7 @@ func (p *Printer) addJob(op, template goipp.Attributes, data []byte) (*job, erro
 	if name == "" {
 		name = "Label"
 	}
-	user := str(op, "requesting-user-name")
-	if user == "" {
-		user = "anonymous"
-	}
+	name, user := clip(name), userOf(op)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -500,7 +510,7 @@ func (p *Printer) addJob(op, template goipp.Attributes, data []byte) (*job, erro
 
 // enqueue needs p.mu. It must not block: Run needs p.mu to take the job.
 func (p *Printer) enqueue(j *job, data []byte) {
-	j.data = data
+	j.data, j.hasDoc = data, true
 	p.setState(j, jobPending, "none", "")
 	select {
 	case p.wake <- struct{}{}:
@@ -512,6 +522,9 @@ func (p *Printer) attach(j *job, op goipp.Attributes, data []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if j.state != jobHeld {
+		if !j.hasDoc {
+			return errGone
+		}
 		if len(data) == 0 {
 			return nil // an empty last document just closes the job
 		}
@@ -526,6 +539,48 @@ func (p *Printer) attach(j *job, op goipp.Attributes, data []byte) error {
 	}
 	p.enqueue(j, data)
 	return nil
+}
+
+var errGone = ippError{goipp.StatusErrorNotPossible, "the job ended before its document came"}
+
+// receive notes that the job's document is on its way, which keeps the job
+// from expiring meanwhile. It refuses a job that was cancelled or gave up
+// waiting before any document arrived.
+func (p *Printer) receive(j *job) (done func(), err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if j.done() && !j.hasDoc {
+		return nil, errGone
+	}
+	j.receiving++
+	return func() {
+		p.mu.Lock()
+		j.receiving--
+		p.mu.Unlock()
+	}, nil
+}
+
+// userOf returns the name the client gave for its user, as jobs record it.
+func userOf(op goipp.Attributes) string {
+	if user := clip(str(op, "requesting-user-name")); user != "" {
+		return user
+	}
+	return "anonymous"
+}
+
+// clip makes a client's text valid UTF-8 and shortens it to what IPP allows
+// for a name, without splitting a character. Names are kept, logged, listed
+// and sent on to the printer.
+func clip(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if len(s) <= maxName {
+		return s
+	}
+	n := maxName
+	for !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (p *Printer) cancelJob(j *job) bool {
@@ -563,7 +618,7 @@ func (p *Printer) find(op goipp.Attributes) (*job, error) {
 func (p *Printer) listJobs(op goipp.Attributes, uri string, res *goipp.Message) {
 	which, user := str(op, "which-jobs"), ""
 	if boolean(op, "my-jobs") {
-		user = str(op, "requesting-user-name")
+		user = userOf(op)
 	}
 	limit, ok := integer(op, "limit")
 	if !ok || limit < 1 {
