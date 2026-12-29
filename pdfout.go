@@ -23,54 +23,78 @@ func fitScale(w, h float64) float64 {
 	return math.Min((pageW-2*margin)/long, (halfH-2*margin)/short)
 }
 
-// writePDF puts each landscape image on its own page.
-func writePDF(images []*image.Gray) ([]byte, error) {
-	var buf bytes.Buffer
-	var offsets []int
-	obj := func(format string, args ...any) {
-		offsets = append(offsets, buf.Len())
-		fmt.Fprintf(&buf, "%d 0 obj\n", len(offsets))
-		fmt.Fprintf(&buf, format, args...)
-		buf.WriteString("\nendobj\n")
+// pdfWriter builds the output one label at a time, so only one full-size
+// image is in memory at once.
+type pdfWriter struct {
+	buf     bytes.Buffer
+	offsets []int // of object n+1
+	pages   int
+}
+
+func newPDFWriter() *pdfWriter {
+	w := &pdfWriter{offsets: make([]int, 2)} // the catalog and page tree come last
+	w.buf.WriteString("%PDF-1.6\n%\xe2\xe3\xcf\xd3\n")
+	return w
+}
+
+// begin starts object n. The caller ends it with "endobj".
+func (w *pdfWriter) begin(n int) {
+	for len(w.offsets) < n {
+		w.offsets = append(w.offsets, 0)
+	}
+	w.offsets[n-1] = w.buf.Len()
+	fmt.Fprintf(&w.buf, "%d 0 obj\n", n)
+}
+
+func (w *pdfWriter) obj(n int, format string, args ...any) {
+	w.begin(n)
+	fmt.Fprintf(&w.buf, format, args...)
+	w.buf.WriteString("\nendobj\n")
+}
+
+// add puts a landscape image on a page of its own.
+func (w *pdfWriter) add(img *image.Gray) error {
+	width, height := img.Rect.Dx(), img.Rect.Dy()
+	scale := fitScale(float64(width), float64(height))
+	dw, dh := float64(width)*scale, float64(height)*scale
+	content := fmt.Sprintf("q %.4f 0 0 %.4f %.4f %.4f cm /Label Do Q", dw, dh, (pageW-dw)/2, (halfH-dh)/2)
+
+	var pix bytes.Buffer
+	zw := zlib.NewWriter(&pix)
+	for y := range height {
+		if _, err := zw.Write(img.Pix[y*img.Stride:][:width]); err != nil {
+			return err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return err
 	}
 
-	buf.WriteString("%PDF-1.6\n%\xe2\xe3\xcf\xd3\n")
+	n := 3 + 3*w.pages
+	w.pages++
+	w.obj(n, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Label %d 0 R >> >> /Contents %d 0 R >>", n+2, n+1)
+	w.obj(n+1, "<< /Length %d >>\nstream\n%s\nendstream", len(content), content)
+	w.begin(n + 2)
+	fmt.Fprintf(&w.buf, "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n", width, height, pix.Len())
+	w.buf.Write(pix.Bytes())
+	w.buf.WriteString("\nendstream\nendobj\n")
+	return nil
+}
+
+func (w *pdfWriter) finish() []byte {
 	// PrintScaling None asks print dialogs not to shrink the page.
-	obj("<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>")
+	w.obj(1, "<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>")
 	var kids bytes.Buffer
-	for i := range images {
+	for i := range w.pages {
 		fmt.Fprintf(&kids, "%d 0 R ", 3+3*i)
 	}
-	obj("<< /Type /Pages /Count %d /Kids [ %s] >>", len(images), kids.String())
+	w.obj(2, "<< /Type /Pages /Count %d /Kids [ %s] >>", w.pages, kids.String())
 
-	for i, img := range images {
-		w, h := img.Rect.Dx(), img.Rect.Dy()
-		scale := fitScale(float64(w), float64(h))
-		dw, dh := float64(w)*scale, float64(h)*scale
-		content := fmt.Sprintf("q %.4f 0 0 %.4f %.4f %.4f cm /Label Do Q", dw, dh, (pageW-dw)/2, (halfH-dh)/2)
-
-		var pix bytes.Buffer
-		zw := zlib.NewWriter(&pix)
-		for y := range h {
-			if _, err := zw.Write(img.Pix[y*img.Stride:][:w]); err != nil {
-				return nil, err
-			}
-		}
-		if err := zw.Close(); err != nil {
-			return nil, err
-		}
-
-		n := 3 + 3*i
-		obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Label %d 0 R >> >> /Contents %d 0 R >>", n+2, n+1)
-		obj("<< /Length %d >>\nstream\n%s\nendstream", len(content), content)
-		obj("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream", w, h, pix.Len(), pix.Bytes())
+	xref := w.buf.Len()
+	fmt.Fprintf(&w.buf, "xref\n0 %d\n0000000000 65535 f \n", len(w.offsets)+1)
+	for _, off := range w.offsets {
+		fmt.Fprintf(&w.buf, "%010d 00000 n \n", off)
 	}
-
-	xref := buf.Len()
-	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
-	for _, off := range offsets {
-		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
-	}
-	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
-	return buf.Bytes(), nil
+	fmt.Fprintf(&w.buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(w.offsets)+1, xref)
+	return w.buf.Bytes()
 }

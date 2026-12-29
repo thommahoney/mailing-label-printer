@@ -19,7 +19,7 @@ const (
 )
 
 // maxKeptPixels bounds the label crops held while the rest of a job is read.
-const maxKeptPixels = 200_000_000
+var maxKeptPixels = 200_000_000
 
 const errRaster = userError("That raster print job is damaged or in an unsupported format.")
 
@@ -32,56 +32,73 @@ type rasterHeader struct {
 	inverted                 bool // 0 means white, as in black-ink colour spaces
 }
 
-func labelsFromRaster(ctx context.Context, data []byte) ([]*image.Gray, error) {
+func labelsFromRaster(ctx context.Context, data []byte, emit func(*image.Gray) error) error {
 	urf := bytes.HasPrefix(data, []byte(urfMagic))
 	skip := len(pwgMagic)
 	if urf {
 		skip = len(urfMagic) + 4 // page count, which may be 0 when streaming
 	}
 	if len(data) < skip {
-		return nil, errRaster
+		return errRaster
 	}
 	r := bufio.NewReader(bytes.NewReader(data[skip:]))
 
 	var hits []detection
+	// Only crops that chooseLabels could still pick are kept: every clear
+	// label, or else the best of the rest.
 	crops := map[int]*image.Gray{}
-	kept := 0
+	kept, anyClear, best := 0, false, -1
 	for page := 0; ; page++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		hdr, err := readRasterHeader(r, urf)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if page >= maxPages {
-			return nil, userError("That print job has too many pages.")
+			return userError("That print job has too many pages.")
 		}
 		img, err := readRasterPage(r, hdr)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if d, ok := findLabel(img, float64(hdr.dpi)); ok {
 			d.page = page
 			hits = append(hits, d)
+			switch {
+			case d.sure():
+				if !anyClear {
+					clear(crops)
+					kept, anyClear = 0, true
+				}
+			case anyClear || (best >= 0 && d.Score <= hits[best].Score):
+				continue
+			default:
+				clear(crops)
+				kept, best = 0, len(hits)-1
+			}
 			crop := cropGray(img, d.Rect)
 			if kept += len(crop.Pix); kept > maxKeptPixels {
-				return nil, userError("That print job is too large to process.")
+				return userError("That print job is too large to process.")
 			}
 			crops[page] = crop
 		}
 	}
 	if len(hits) == 0 {
-		return nil, errBlank
+		return errBlank
 	}
-	var out []*image.Gray
+	// Enlarged one at a time: together they could be many times the budget.
 	for _, d := range chooseLabels(hits) {
-		out = append(out, upscale(crops[d.page]))
+		if err := emit(upscale(crops[d.page])); err != nil {
+			return err
+		}
+		delete(crops, d.page)
 	}
-	return out, nil
+	return nil
 }
 
 // readRasterHeader returns io.EOF when there are no more pages.

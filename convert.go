@@ -48,8 +48,9 @@ const errBlank = userError("No label found: the file looks blank.")
 
 // Converter turns uploads into printable PDFs, one at a time.
 type Converter struct {
-	pool pdfium.Pool
-	sem  chan struct{}
+	pool    pdfium.Pool
+	sem     chan struct{}
+	timeout time.Duration
 }
 
 func NewConverter() (*Converter, error) {
@@ -64,10 +65,18 @@ func NewConverter() (*Converter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Converter{pool: pool, sem: make(chan struct{}, 1)}, nil
+	return &Converter{pool: pool, sem: make(chan struct{}, 1), timeout: convertTimeout}, nil
 }
 
-func (c *Converter) Close() { _ = c.pool.Close() }
+// Close waits briefly for a conversion in progress, which ends once its
+// context does, so the engine isn't closed underneath it.
+func (c *Converter) Close() {
+	select {
+	case c.sem <- struct{}{}:
+	case <-time.After(5 * time.Second):
+	}
+	_ = c.pool.Close()
+}
 
 // Convert returns a US Letter PDF and its page count.
 func (c *Converter) Convert(ctx context.Context, data []byte) ([]byte, int, error) {
@@ -78,17 +87,20 @@ func (c *Converter) Convert(ctx context.Context, data []byte) ([]byte, int, erro
 		return nil, 0, ctx.Err()
 	}
 	parent := ctx
-	ctx, cancel := context.WithTimeout(ctx, convertTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	var labels []*image.Gray
+	// Each label is written out as it is produced, so full-size images
+	// aren't all held at once.
+	w := newPDFWriter()
+	emit := func(label *image.Gray) error { return w.add(landscape(label)) }
 	var err error
 	if bytes.Contains(data[:min(len(data), 1024)], []byte("%PDF-")) {
-		labels, err = c.labelsFromPDF(ctx, data)
+		err = c.labelsFromPDF(ctx, data, emit)
 	} else if isRaster(data) {
-		labels, err = labelsFromRaster(ctx, data)
+		err = labelsFromRaster(ctx, data, emit)
 	} else {
-		labels, err = labelsFromImage(data)
+		err = labelsFromImage(data, emit)
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
@@ -96,70 +108,72 @@ func (c *Converter) Convert(ctx context.Context, data []byte) ([]byte, int, erro
 		}
 		return nil, 0, err
 	}
-	for i := range labels {
-		labels[i] = landscape(labels[i])
-	}
-	out, err := writePDF(labels)
-	return out, len(labels), err
+	return w.finish(), w.pages, nil
 }
 
-func labelsFromImage(data []byte) ([]*image.Gray, error) {
+func labelsFromImage(data []byte, emit func(*image.Gray) error) error {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, userError("That file type isn't supported. Use a PDF, PNG, JPG, GIF, WebP, TIFF or BMP.")
+		return userError("That file type isn't supported. Use a PDF, PNG, JPG, GIF, WebP, TIFF or BMP.")
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxPixels/cfg.Height {
-		return nil, userError("That image has too many pixels to process.")
+		return userError("That image has too many pixels to process.")
 	}
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, userError("That image is damaged and couldn't be read.")
+		return userError("That image is damaged and couldn't be read.")
 	}
 	gray := toGray(src)
 	found, ok := findLabel(gray, 0)
 	if !ok {
-		return nil, errBlank
+		return errBlank
 	}
-	return []*image.Gray{upscale(cropGray(gray, found.Rect))}, nil
+	return emit(upscale(cropGray(gray, found.Rect)))
 }
 
-func (c *Converter) labelsFromPDF(ctx context.Context, data []byte) ([]*image.Gray, error) {
+func (c *Converter) labelsFromPDF(ctx context.Context, data []byte, emit func(*image.Gray) error) error {
 	inst, err := c.pool.GetInstance(30 * time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("pdf engine: %w", err)
+		return fmt.Errorf("pdf engine: %w", err)
 	}
 	// The engine's calls can't be interrupted, so when ctx ends the instance
 	// is killed and the pool makes a new one for the next job.
-	stop := context.AfterFunc(ctx, func() { _ = inst.Kill() })
+	killed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(killed)
+		_ = inst.Kill()
+	})
 	defer func() {
 		if stop() {
 			_ = inst.Close()
+		} else {
+			<-killed
 		}
 	}()
 
 	doc, err := inst.OpenDocument(&requests.OpenDocument{File: &data})
 	if err != nil {
 		if errors.Is(err, pdfiumerrors.ErrPassword) {
-			return nil, userError("That PDF is password protected. Save an unlocked copy and try again.")
+			return userError("That PDF is password protected. Save an unlocked copy and try again.")
 		}
-		return nil, userError("That PDF is damaged and couldn't be read.")
+		return userError("That PDF is damaged and couldn't be read.")
 	}
 	count, err := inst.FPDF_GetPageCount(&requests.FPDF_GetPageCount{Document: doc.Document})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if count.PageCount > maxPages {
-		return nil, userError(fmt.Sprintf("That PDF has %d pages; the limit is %d.", count.PageCount, maxPages))
+		return userError(fmt.Sprintf("That PDF has %d pages; the limit is %d.", count.PageCount, maxPages))
 	}
 
 	var hits []detection
 	for i := range count.PageCount {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		size, err := inst.FPDF_GetPageSizeByIndex(&requests.FPDF_GetPageSizeByIndex{Document: doc.Document, Index: i})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if size.Width <= 0 || size.Height <= 0 {
 			continue
@@ -167,11 +181,11 @@ func (c *Converter) labelsFromPDF(ctx context.Context, data []byte) ([]*image.Gr
 		// Oversized pages are analysed at a lower resolution, not refused.
 		dpi := min(analysisDPI, int(4400*72/math.Max(size.Width, size.Height)))
 		if dpi < 10 {
-			return nil, userError("That PDF's page is too large to process.")
+			return userError("That PDF's page is too large to process.")
 		}
 		page, err := renderPDF(inst, doc.Document, i, dpi, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if d, ok := findLabel(page, float64(dpi)); ok {
 			// Pixels to points, for the full-resolution render below.
@@ -184,23 +198,24 @@ func (c *Converter) labelsFromPDF(ctx context.Context, data []byte) ([]*image.Gr
 		}
 	}
 	if len(hits) == 0 {
-		return nil, errBlank
+		return errBlank
 	}
 
-	var out []*image.Gray
 	for _, h := range chooseLabels(hits) {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		p := h.points
 		dpi := int(math.Ceil(outputDPI * fitScale(p[2], p[3])))
 		img, err := renderPDF(inst, doc.Document, h.page, max(dpi, 10), &requests.RenderPageCrop{X: p[0], Y: p[1], Width: p[2], Height: p[3]})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, img)
+		if err := emit(img); err != nil {
+			return err
+		}
 	}
-	return out, nil
+	return nil
 }
 
 // chooseLabels keeps the pages that clearly hold a label, so receipts and
@@ -209,7 +224,7 @@ func chooseLabels(hits []detection) []detection {
 	var keep []detection
 	best := hits[0]
 	for _, h := range hits {
-		if h.Barcode && h.Score >= 0.5 {
+		if h.sure() {
 			keep = append(keep, h)
 		}
 		if h.Score > best.Score {
@@ -221,6 +236,9 @@ func chooseLabels(hits []detection) []detection {
 	}
 	return keep
 }
+
+// sure reports whether a page plainly holds a label.
+func (d detection) sure() bool { return d.Barcode && d.Score >= 0.5 }
 
 func renderPDF(inst pdfium.Pdfium, doc references.FPDF_DOCUMENT, page, dpi int, crop *requests.RenderPageCrop) (*image.Gray, error) {
 	res, err := inst.RenderPageInDPI(&requests.RenderPageInDPI{
