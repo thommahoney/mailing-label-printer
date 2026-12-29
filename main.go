@@ -59,7 +59,11 @@ func main() {
 			log.Fatal(err)
 		}
 		port := envOr("IPP_PORT", "8631")
-		printer := NewPrinter(envOr("PRINTER_NAME", "Label Printer"), conv, fwd)
+		name := envOr("PRINTER_NAME", "Label Printer")
+		if len(name) > maxServiceName {
+			log.Fatalf("PRINTER_NAME is %d bytes; the network can announce at most %d", len(name), maxServiceName)
+		}
+		printer := NewPrinter(name, conv, fwd)
 		go printer.Run(ctx)
 		lan := os.Getenv("LAN_INTERFACE")
 		if lan == "" {

@@ -33,6 +33,9 @@ const (
 	cacheFlush = 1 << 15
 )
 
+// maxServiceName is the longest name DNS can carry in one label.
+const maxServiceName = 63
+
 var mdnsGroup = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
 
 func newResponder(name, host, service, subtype string, port uint16, txt []string, ips func() []net.IP) *responder {
