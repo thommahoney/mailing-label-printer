@@ -63,6 +63,9 @@ func NewConverter() (*Converter, error) {
 		RuntimeConfig: wazero.NewRuntimeConfig().
 			WithCoreFeatures(api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling).
 			WithCloseOnContextDone(true),
+		// The engine reads uploads from memory, so it gets no files at all;
+		// the default would mount the whole filesystem.
+		FSConfig: wazero.NewFSConfig(),
 	})
 	if err != nil {
 		return nil, err
