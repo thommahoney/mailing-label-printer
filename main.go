@@ -109,8 +109,14 @@ func serveOn(ctx context.Context, what string, handler http.Handler, hosts func(
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       2 * time.Minute,
 	}
-	defer srv.Close()
 	bound := map[string]net.Listener{}
+	defer func() {
+		_ = srv.Close()
+		// Close doesn't reach a listener whose Serve hasn't started yet.
+		for _, l := range bound {
+			_ = l.Close()
+		}
+	}()
 	failed := map[string]bool{} // addresses already reported as unusable
 	broken := make(chan error, 1)
 	started := false

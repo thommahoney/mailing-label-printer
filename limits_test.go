@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -506,6 +507,11 @@ func TestServeStartup(t *testing.T) {
 	if err := serveOn(ctx, "test", ok, func() []string { return []string{"127.0.0.1"} }, port, time.Hour); err == nil {
 		t.Error("a port in use was not reported")
 	}
+	// The port being in use on any address is reported, even when another
+	// address could be bound.
+	if err := serveOn(ctx, "test", ok, func() []string { return []string{"127.0.0.2", "127.0.0.1"} }, port, time.Hour); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Errorf("a port in use on one of two addresses: got %v", err)
+	}
 	// 192.0.2.1 is a documentation address that no interface here has.
 	if err := serveOn(ctx, "test", ok, func() []string { return []string{"192.0.2.1"} }, "0", time.Hour); err == nil {
 		t.Error("having no usable address was not reported")
@@ -516,7 +522,7 @@ func TestServeStartup(t *testing.T) {
 	}()
 	select {
 	case err := <-result:
-		t.Errorf("stopped with one address still usable: %v", err)
+		t.Fatalf("stopped with one address still usable: %v", err)
 	case <-time.After(300 * time.Millisecond):
 	}
 	cancel()
