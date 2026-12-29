@@ -97,6 +97,8 @@ type received struct {
 	pdf []byte
 }
 
+const testWait = 3 * time.Minute // for anything that includes a conversion
+
 func ippCall(t *testing.T, url string, op goipp.Op, doc []byte, extra ...goipp.Attribute) *goipp.Message {
 	t.Helper()
 	req := goipp.NewRequest(goipp.DefaultVersion, op, 7)
@@ -155,7 +157,8 @@ func TestPrinter(t *testing.T) {
 
 	wait := func(id, want int) *goipp.Message {
 		t.Helper()
-		for range 300 {
+		// Generous, because the race detector slows a conversion many times over.
+		for deadline := time.Now().Add(testWait); time.Now().Before(deadline); {
 			m := ippCall(t, front.URL, goipp.OpGetJobAttributes, nil, ints("job-id", goipp.TagInteger, id))
 			if s, _ := integer(m.Job, "job-state"); s >= jobCanceled {
 				if s != want {
@@ -209,7 +212,7 @@ func TestPrinter(t *testing.T) {
 	upstream.Close()
 	m = ippCall(t, front.URL, goipp.OpPrintJob, doc)
 	id, _ = integer(m.Job, "job-id")
-	for range 200 {
+	for deadline := time.Now().Add(testWait); time.Now().Before(deadline); {
 		m = ippCall(t, front.URL, goipp.OpGetJobAttributes, nil, ints("job-id", goipp.TagInteger, id))
 		if s, _ := integer(m.Job, "job-state"); s == jobStopped {
 			break
