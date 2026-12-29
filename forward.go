@@ -124,7 +124,7 @@ func (f *Forwarder) Send(ctx context.Context, pdf []byte, title, user string, co
 	op.Add(attr("document-format", goipp.TagMimeType, "application/pdf"))
 
 	media := goipp.Collection{mediaSize(21590, 27940)}
-	if f.mediaType != "" {
+	if f.mediaType != "" && f.mediaType != "none" {
 		media.Add(attr("media-type", goipp.TagKeyword, f.mediaType))
 	}
 	if f.tray != "" && f.tray != "auto" {
