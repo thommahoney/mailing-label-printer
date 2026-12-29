@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 
 # The built binary.
 /mailing-label-printer
@@ -15,3 +17,8 @@
 *.bmp
 *.urf
 *.pwg
+
+# Editor and tool folders.
+.vscode/
+.idea/
+.claude/

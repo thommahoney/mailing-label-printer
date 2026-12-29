@@ -1,4 +1,20 @@
 .git
+.github
 .env
+.env.*
 *.md
 docker-compose.yml
+scripts
+
+# Labels hold real names and addresses.
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.tif
+*.tiff
+*.bmp
+*.urf
+*.pwg
