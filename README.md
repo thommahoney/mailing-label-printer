@@ -6,7 +6,9 @@ There are two ways to use it:
 
 - **Web page:** `http://<host>:8090`. Drop, paste or choose a file and get the PDF back.
 - **Network printer:** "Label Printer" shows up on the LAN. Print to it from any
-  app, and the finished sheet goes straight to the real printer.
+  app, and the finished sheet goes straight to the real printer. If it doesn't
+  show up, add it by address: `ipp://mailing-label-printer.local:8631/ipp/print`,
+  or `ipp://<LAN address>:8631/ipp/print` if that name isn't found.
 
 ## Requirements
 
@@ -31,6 +33,7 @@ With ufw, replacing the interface and subnet with your own:
 
     sudo ufw allow in on <interface> to any port 8090 proto tcp
     sudo ufw allow from <LAN subnet> to any port 8631 proto tcp
+    sudo ufw allow from <LAN subnet> to any port 5353 proto udp
 
 ## Optional: access over a VPN such as Tailscale
 
@@ -54,8 +57,11 @@ With ufw:
   Other pages are skipped. Only one label is taken from each page.
 - Labels are scaled to fill the half sheet and printed in grayscale.
 - If the real printer is offline, a print job waits up to 10 minutes.
+- Waiting print jobs are held in memory. They are lost if the container restarts.
 - `PRINTER_TRAY` defaults to `auto`. Set it to the tray that holds the label
   sheets if the printer picks the wrong one.
+- Jobs ask the printer for `labels` media. Set `PRINTER_MEDIA_TYPE=none` if the
+  printer rejects that.
 
 ## Formats and limits
 
@@ -64,6 +70,7 @@ With ufw:
 - A file or print job can be up to 40 MB, 20 pages, and 50 megapixels per image
   or raster page.
 - Up to 10 print jobs can wait at once. More are refused until one finishes.
+- A print job can ask for up to 10 copies.
 - A conversion that takes longer than 2 minutes is stopped.
 
 ## Security
@@ -75,6 +82,13 @@ This is meant for a home or other trusted network.
   the printer.
 - Anyone who can reach the printer can also list and cancel other people's jobs,
   including their job names and user names.
+- Anyone who can reach the printer can fill its queue of 10 jobs, which stops
+  others printing until those jobs finish or expire.
+- The service limits how much it reads and how many connections it takes, but
+  a device on the network may still be able to exhaust its memory and stop it.
+- Requests aren't checked for where they come from. A malicious web page opened
+  by someone on the network could reach the web page and the printer through
+  that person's browser (DNS rebinding).
 - Nothing is encrypted. Labels, with their names and addresses, cross the
   network in the clear, both to this service and on to the real printer.
 - If `PRINTER_URI` uses a `.local` name, any device on the LAN that answers to
