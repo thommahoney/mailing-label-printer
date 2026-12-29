@@ -241,7 +241,8 @@ type block struct {
 // holds together ones with wide empty areas.
 func (g *inkGrid) linkRules(cells float64, reach int) {
 	g.linked = slices.Clone(g.ink)
-	minLen, tol := int(1.5*cells), int(0.05*cells)+1
+	// A rule is at least one cell long, however coarse the grid.
+	minLen, tol := max(1, int(1.5*cells)), int(0.05*cells)+1
 	type rule struct{ line, from, to int }
 	for axis := range 2 {
 		lines, n := g.h, g.w

@@ -11,7 +11,9 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"log"
 	"math"
+	"runtime/debug"
 	"time"
 
 	pdfium "github.com/klippa-app/go-pdfium"
@@ -79,7 +81,15 @@ func (c *Converter) Close() {
 }
 
 // Convert returns a US Letter PDF and its page count.
-func (c *Converter) Convert(ctx context.Context, data []byte) ([]byte, int, error) {
+func (c *Converter) Convert(ctx context.Context, data []byte) (pdf []byte, pages int, err error) {
+	// Uploads reach decoders and detection code that may have bugs. One that
+	// panics must cost this conversion, not the print queue.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("conversion panicked: %v\n%s", r, debug.Stack())
+			pdf, pages, err = nil, 0, fmt.Errorf("conversion panicked: %v", r)
+		}
+	}()
 	select {
 	case c.sem <- struct{}{}:
 		defer func() { <-c.sem }()
@@ -94,7 +104,6 @@ func (c *Converter) Convert(ctx context.Context, data []byte) ([]byte, int, erro
 	// aren't all held at once.
 	w := newPDFWriter()
 	emit := func(label *image.Gray) error { return w.add(landscape(label)) }
-	var err error
 	if bytes.Contains(data[:min(len(data), 1024)], []byte("%PDF-")) {
 		err = c.labelsFromPDF(ctx, data, emit)
 	} else if isRaster(data) {
