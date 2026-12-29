@@ -250,11 +250,16 @@ func newHandlerWithSlots(conv *Converter, uploads chan struct{}) http.Handler {
 	mux.HandleFunc("POST /convert", func(w http.ResponseWriter, r *http.Request) {
 		// Wait for a turn before reading, which bounds the memory held by
 		// uploads in flight. Neither this wait nor the one for the converter
-		// counts against the time allowed for the upload and the reply.
+		// counts against the time allowed for the upload and the reply. The
+		// wait is short, as a waiting request holds memory too, and a client
+		// that gives up isn't noticed until the request's body has been read.
 		select {
 		case uploads <- struct{}{}:
 			defer func() { <-uploads }()
 		case <-r.Context().Done():
+			return
+		case <-time.After(intakeWait):
+			http.Error(w, "Too many uploads are in progress. Try again in a moment.", http.StatusServiceUnavailable)
 			return
 		}
 		rc := http.NewResponseController(w)

@@ -25,7 +25,6 @@ const (
 	maxJobSize     = 40 << 20
 	maxAttributes  = 64 << 10 // bytes of IPP attributes in one request
 	maxIntake      = 2        // documents being received at once
-	intakeWait     = 30 * time.Second
 	maxPendingJobs = 10
 	maxJobHistory  = 50
 	maxCopies      = 10
@@ -34,6 +33,9 @@ const (
 	retryFor       = 10 * time.Minute
 	urfSupport     = "V1.4,CP99,W8,SRGB24,RS300-600,IS1,MT1-5,OB10,PQ4,DM1"
 )
+
+// intakeWait is how long a request waits for a turn to send its document.
+var intakeWait = 30 * time.Second
 
 var documentFormats = []string{
 	"application/pdf", "image/urf", "image/pwg-raster", "image/jpeg", "image/png", "application/octet-stream",
@@ -455,6 +457,8 @@ func (p *Printer) active() int {
 // admit waits for a turn to receive a document, which bounds the memory held
 // by uploads in flight. The wait is short, because a waiting request holds
 // memory too, and it doesn't count against the time allowed for the upload.
+// A client that gives up isn't noticed until the wait ends: the server only
+// watches for that once the request's body has been read.
 func (p *Printer) admit(w http.ResponseWriter, r *http.Request) (release func(), err error) {
 	select {
 	case p.intake <- struct{}{}:

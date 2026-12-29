@@ -530,3 +530,20 @@ func TestServeStartup(t *testing.T) {
 		t.Errorf("after shutdown: %v", err)
 	}
 }
+
+// An upload doesn't wait for ever for its turn.
+func TestUploadWaitEnds(t *testing.T) {
+	defer func(d time.Duration) { intakeWait = d }(intakeWait)
+	intakeWait = 50 * time.Millisecond
+	slots := make(chan struct{}, maxUploads)
+	for range maxUploads {
+		slots <- struct{}{}
+	}
+	rec := postForm(t, newHandlerWithSlots(nil, slots), "label", []byte("x"))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status %d, want 503", rec.Code)
+	}
+	if len(slots) != maxUploads {
+		t.Error("a slot was released that was never taken")
+	}
+}
