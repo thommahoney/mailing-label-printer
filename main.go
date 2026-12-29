@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,6 +31,7 @@ const (
 
 	readTimeout  = 2 * time.Minute // for a whole request
 	writeTimeout = 3 * time.Minute // from the request's headers to the end of the reply
+	rebindEvery  = 5 * time.Second // how often an interface's addresses are checked
 )
 
 //go:embed web/index.html
@@ -74,8 +76,32 @@ func main() {
 	time.Sleep(300 * time.Millisecond) // let mDNS say goodbye
 }
 
-// serve runs handler on one interface until ctx ends.
+// serve runs handler on one interface's addresses until ctx ends, waiting for
+// the interface to come up: at boot, Docker is often ready before a VPN
+// interface has an address. With no interface name it serves on loopback.
 func serve(ctx context.Context, what string, handler http.Handler, iface, port string) {
+	logged := false
+	hosts := func() []string {
+		if iface == "" {
+			return []string{"127.0.0.1"}
+		}
+		h := interfaceHosts(iface)
+		if len(h) == 0 && !logged {
+			log.Printf("%s: waiting for an address on interface %q", what, iface)
+			logged = true
+		}
+		return h
+	}
+	if err := serveOn(ctx, what, handler, hosts, port, rebindEvery); err != nil {
+		log.Fatalf("%s: %v", what, err)
+	}
+}
+
+// serveOn runs handler on the addresses hosts returns, checking them again
+// every so often: when a DHCP lease moves the interface to a new address, the
+// service has to move with it. It returns an error only when it can't go on:
+// the port is taken at startup, or none of the first addresses can be used.
+func serveOn(ctx context.Context, what string, handler http.Handler, hosts func() []string, port string, every time.Duration) error {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -83,23 +109,67 @@ func serve(ctx context.Context, what string, handler http.Handler, iface, port s
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       2 * time.Minute,
 	}
-	listeners, err := listen(ctx, iface, port)
-	if err != nil {
-		if ctx.Err() == nil {
-			log.Fatalf("%s: %v", what, err)
-		}
-		return
-	}
-	for _, l := range listeners {
-		log.Printf("%s listening on %s", what, l.Addr())
-		go func() {
-			if err := srv.Serve(netutil.LimitListener(l, maxConns)); !errors.Is(err, http.ErrServerClosed) {
-				log.Fatalf("%s: %v", what, err)
+	defer srv.Close()
+	bound := map[string]net.Listener{}
+	failed := map[string]bool{} // addresses already reported as unusable
+	broken := make(chan error, 1)
+	started := false
+	for ctx.Err() == nil {
+		want := hosts()
+		var lastErr error
+		for h, l := range bound {
+			if !slices.Contains(want, h) {
+				log.Printf("%s no longer listening on %s", what, l.Addr())
+				_ = l.Close() // connections already open carry on
+				delete(bound, h)
 			}
-		}()
+		}
+		for _, h := range want {
+			if bound[h] != nil {
+				continue
+			}
+			l, err := net.Listen("tcp", net.JoinHostPort(h, port))
+			if err != nil {
+				// A port in use at startup is a setup mistake. Anything
+				// else may pass: an IPv6 address can't be bound until the
+				// network has finished checking it.
+				if !started && errors.Is(err, syscall.EADDRINUSE) {
+					return err
+				}
+				lastErr = err
+				if !failed[h] {
+					log.Printf("%s: %v", what, err)
+					failed[h] = true
+				}
+				continue
+			}
+			delete(failed, h)
+			bound[h] = l
+			log.Printf("%s listening on %s", what, l.Addr())
+			go func() {
+				err := srv.Serve(netutil.LimitListener(l, maxConns))
+				if !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					select {
+					case broken <- err:
+					default:
+					}
+				}
+			}()
+		}
+		if !started && len(want) > 0 {
+			if len(bound) == 0 {
+				return lastErr
+			}
+			started = true
+		}
+		select {
+		case <-ctx.Done():
+		case err := <-broken:
+			return err
+		case <-time.After(every):
+		}
 	}
-	<-ctx.Done()
-	_ = srv.Close()
+	return nil
 }
 
 // waitDefaultInterface returns the interface that holds the default route.
@@ -128,38 +198,6 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-// listen binds only to the addresses of the named interface, waiting for it to
-// come up: at boot, Docker is often ready before a VPN interface has an address.
-// With no interface name it binds to loopback.
-func listen(ctx context.Context, iface, port string) ([]net.Listener, error) {
-	if iface == "" {
-		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
-		return []net.Listener{l}, err
-	}
-	for logged := false; ; {
-		if hosts := interfaceHosts(iface); len(hosts) > 0 {
-			var out []net.Listener
-			for _, h := range hosts {
-				l, err := net.Listen("tcp", net.JoinHostPort(h, port))
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, l)
-			}
-			return out, nil
-		}
-		if !logged {
-			log.Printf("waiting for an address on interface %q", iface)
-			logged = true
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(2 * time.Second):
-		}
-	}
 }
 
 // interfaceHosts returns the interface's usable addresses, or nil until it has

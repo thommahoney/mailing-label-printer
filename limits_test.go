@@ -9,9 +9,11 @@ import (
 	"image/png"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -422,5 +424,103 @@ func TestLateDocument(t *testing.T) {
 	ippCall(t, front.URL, goipp.OpCancelJob, nil, sent)
 	if m := ippCall(t, front.URL, goipp.OpSendDocument, nil, sent, last); status(m) != goipp.StatusOk {
 		t.Errorf("closing a job that had its document: %s", status(m))
+	}
+}
+
+// When the interface's address changes, the service moves to the new one.
+func TestServeFollowsAddress(t *testing.T) {
+	var host atomic.Value
+	host.Store("127.0.0.1")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 2 * time.Second}
+	var port string
+	reachable := func(h string) bool {
+		res, err := client.Get("http://" + net.JoinHostPort(h, port) + "/")
+		if err != nil {
+			return false
+		}
+		res.Body.Close()
+		return true
+	}
+
+	// The port is free when chosen, but something else may take it before
+	// it is used, so a start that fails is tried again on another.
+	for try := 0; ; try++ {
+		probe, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ = net.SplitHostPort(probe.Addr().String())
+		probe.Close()
+		failed := make(chan error, 1)
+		go func() {
+			failed <- serveOn(ctx, "test", ok, func() []string { return []string{host.Load().(string)} }, port, 20*time.Millisecond)
+		}()
+		var startErr error
+		for deadline := time.Now().Add(20 * time.Second); startErr == nil && !reachable("127.0.0.1"); {
+			select {
+			case startErr = <-failed:
+			case <-time.After(10 * time.Millisecond):
+				if time.Now().After(deadline) {
+					t.Fatal("never served on the first address")
+				}
+			}
+		}
+		if startErr == nil {
+			break
+		}
+		if try == 4 {
+			t.Fatal(startErr)
+		}
+	}
+	await := func(what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+	host.Store("127.0.0.2")
+	await("never moved to the new address", func() bool { return reachable("127.0.0.2") })
+	await("still serving on the old address", func() bool { return !reachable("127.0.0.1") })
+	host.Store("127.0.0.1")
+	await("never moved back", func() bool { return reachable("127.0.0.1") })
+}
+
+// A port already in use stops the service at startup; an address that can't
+// be bound yet doesn't, as long as another one works.
+func TestServeStartup(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	_, port, _ := net.SplitHostPort(taken.Addr().String())
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := serveOn(ctx, "test", ok, func() []string { return []string{"127.0.0.1"} }, port, time.Hour); err == nil {
+		t.Error("a port in use was not reported")
+	}
+	// 192.0.2.1 is a documentation address that no interface here has.
+	if err := serveOn(ctx, "test", ok, func() []string { return []string{"192.0.2.1"} }, "0", time.Hour); err == nil {
+		t.Error("having no usable address was not reported")
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- serveOn(ctx, "test", ok, func() []string { return []string{"192.0.2.1", "127.0.0.2"} }, port, time.Hour)
+	}()
+	select {
+	case err := <-result:
+		t.Errorf("stopped with one address still usable: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	cancel()
+	if err := <-result; err != nil {
+		t.Errorf("after shutdown: %v", err)
 	}
 }
