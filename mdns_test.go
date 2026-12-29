@@ -51,3 +51,13 @@ func TestResponder(t *testing.T) {
 		}
 	}
 }
+
+func TestOnLink(t *testing.T) {
+	_, lan, _ := net.ParseCIDR("192.168.7.20/24")
+	addrs := []net.Addr{lan, &net.IPAddr{IP: net.IPv4(10, 0, 0, 1)}}
+	for ip, want := range map[string]bool{"192.168.7.99": true, "192.168.8.1": false, "10.0.0.1": false, "100.64.0.5": false} {
+		if got := onLink(addrs, net.ParseIP(ip)); got != want {
+			t.Errorf("onLink(%s) = %v, want %v", ip, got, want)
+		}
+	}
+}

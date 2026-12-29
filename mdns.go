@@ -162,6 +162,14 @@ func legacy(reply, q *dns.Msg) {
 	}
 }
 
+// onLink reports whether ip is inside one of an interface's own networks.
+func onLink(addrs []net.Addr, ip net.IP) bool {
+	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
+		n, ok := a.(*net.IPNet)
+		return ok && n.Contains(ip)
+	})
+}
+
 // run announces the service on ifc and answers queries until ctx ends.
 func (r *responder) run(ctx context.Context, ifc *net.Interface) error {
 	conn, err := net.ListenMulticastUDP("udp4", ifc, mdnsGroup)
@@ -191,6 +199,11 @@ func (r *responder) run(ctx context.Context, ifc *net.Interface) error {
 			n, from, err := conn.ReadFromUDP(buf)
 			if err != nil {
 				return
+			}
+			// Only neighbours get answers: this socket also hears queries
+			// sent straight to the host's other addresses, such as a VPN's.
+			if addrs, err := ifc.Addrs(); err != nil || !onLink(addrs, from.IP) {
+				continue
 			}
 			q := new(dns.Msg)
 			if q.Unpack(buf[:n]) != nil || q.Response {
