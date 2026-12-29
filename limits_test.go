@@ -418,6 +418,52 @@ func TestLateDocument(t *testing.T) {
 	}
 	finished()
 
+	// The same through a real upload that stalls part way.
+	stalled := create()
+	req := goipp.NewRequest(goipp.DefaultVersion, goipp.OpSendDocument, 7)
+	req.Operation.Add(charsetAttr)
+	req.Operation.Add(languageAttr)
+	req.Operation.Add(attr("printer-uri", goipp.TagURI, "ipp://test/ipp/print"))
+	req.Operation.Add(stalled)
+	req.Operation.Add(last)
+	head, _ := req.EncodeBytes()
+	pr, pw := io.Pipe()
+	replied := make(chan struct{})
+	go func() {
+		defer close(replied)
+		if res, err := http.Post(front.URL+ippPath, goipp.ContentType, pr); err == nil {
+			res.Body.Close()
+		}
+	}()
+	go pw.Write(append(head, doc...))
+	p.mu.Lock()
+	stalledJob := p.jobs[len(p.jobs)-1]
+	p.mu.Unlock()
+	uploading := func() int {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return stalledJob.receiving
+	}
+	for deadline := time.Now().Add(testWait); uploading() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the stalled upload never started")
+		}
+	}
+	p.mu.Lock()
+	stalledJob.created = time.Now().Add(-heldFor - time.Minute)
+	p.mu.Unlock()
+	m = ippCall(t, front.URL, goipp.OpGetJobAttributes, nil, stalled)
+	if s, _ := integer(m.Job, "job-state"); s != jobHeld {
+		t.Errorf("job expired during its upload: state %d, want %d", s, jobHeld)
+	}
+	pw.CloseWithError(io.ErrUnexpectedEOF)
+	<-replied
+	for deadline := time.Now().Add(testWait); uploading() != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the upload was never counted as over")
+		}
+	}
+
 	// A job that has its document still accepts the empty one that closes it.
 	sent := create()
 	if m := ippCall(t, front.URL, goipp.OpSendDocument, doc, sent, goipp.MakeAttribute("last-document", goipp.TagBoolean, goipp.Boolean(false))); status(m) != goipp.StatusOk {
