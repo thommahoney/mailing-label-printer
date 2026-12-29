@@ -19,11 +19,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/netutil"
 )
 
 const (
 	maxUpload  = 40 << 20
-	maxUploads = 2 // uploads being received at once
+	maxUploads = 2  // uploads being received at once
+	maxConns   = 64 // connections open to one listener
+
+	readTimeout  = 2 * time.Minute // for a whole request
+	writeTimeout = 3 * time.Minute // from the request's headers to the end of the reply
 )
 
 //go:embed web/index.html
@@ -73,8 +79,8 @@ func serve(ctx context.Context, what string, handler http.Handler, iface, port s
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       2 * time.Minute,
-		WriteTimeout:      3 * time.Minute,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       2 * time.Minute,
 	}
 	listeners, err := listen(ctx, iface, port)
@@ -87,7 +93,7 @@ func serve(ctx context.Context, what string, handler http.Handler, iface, port s
 	for _, l := range listeners {
 		log.Printf("%s listening on %s", what, l.Addr())
 		go func() {
-			if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+			if err := srv.Serve(netutil.LimitListener(l, maxConns)); !errors.Is(err, http.ErrServerClosed) {
 				log.Fatalf("%s: %v", what, err)
 			}
 		}()
@@ -98,12 +104,16 @@ func serve(ctx context.Context, what string, handler http.Handler, iface, port s
 
 // waitDefaultInterface returns the interface that holds the default route.
 func waitDefaultInterface(ctx context.Context) string {
-	for ctx.Err() == nil {
+	for logged := false; ctx.Err() == nil; {
 		routes, _ := os.ReadFile("/proc/net/route")
 		for _, line := range strings.Split(string(routes), "\n") {
 			if f := strings.Fields(line); len(f) > 7 && f[1] == "00000000" && f[7] == "00000000" {
 				return f[0]
 			}
+		}
+		if !logged {
+			log.Print("waiting for an IPv4 default route to find the LAN interface; set LAN_INTERFACE to name it instead")
+			logged = true
 		}
 		select {
 		case <-ctx.Done():
@@ -180,6 +190,12 @@ func interfaceHosts(name string) []string {
 }
 
 func newHandler(conv *Converter) http.Handler {
+	return newHandlerWithSlots(conv, make(chan struct{}, maxUploads))
+}
+
+// newHandlerWithSlots takes the channel that limits uploads in flight, so
+// tests can watch it.
+func newHandlerWithSlots(conv *Converter, uploads chan struct{}) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, webFS, "web/index.html")
@@ -187,16 +203,19 @@ func newHandler(conv *Converter) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
-	uploads := make(chan struct{}, maxUploads)
 	mux.HandleFunc("POST /convert", func(w http.ResponseWriter, r *http.Request) {
 		// Wait for a turn before reading, which bounds the memory held by
-		// uploads in flight.
+		// uploads in flight. Neither this wait nor the one for the converter
+		// counts against the time allowed for the upload and the reply.
 		select {
 		case uploads <- struct{}{}:
 			defer func() { <-uploads }()
 		case <-r.Context().Done():
 			return
 		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
+		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 		r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
 		data, filename, err := readUpload(r)
 		if err != nil {
@@ -214,7 +233,11 @@ func newHandler(conv *Converter) http.Handler {
 
 		start := time.Now()
 		pdf, pages, err := conv.Convert(r.Context(), data)
+		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 		if err != nil {
+			if r.Context().Err() != nil {
+				return // the client went away
+			}
 			var ue userError
 			if errors.As(err, &ue) {
 				http.Error(w, ue.Error(), http.StatusUnprocessableEntity)

@@ -7,10 +7,81 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+// Only maxUploads uploads are read at once; the next waits its turn.
+func TestUploadSlots(t *testing.T) {
+	conv, err := NewConverter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conv.Close()
+	slots := make(chan struct{}, maxUploads)
+	front := httptest.NewServer(newHandlerWithSlots(conv, slots))
+	defer front.Close()
+
+	// Stalled uploads: the headers are sent and the body never finishes.
+	var stalled []*io.PipeWriter
+	for range maxUploads {
+		pr, pw := io.Pipe()
+		stalled = append(stalled, pw)
+		req, _ := http.NewRequest(http.MethodPost, front.URL+"/convert", pr)
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+		go func() {
+			if res, err := http.DefaultClient.Do(req); err == nil {
+				res.Body.Close()
+			}
+		}()
+	}
+	for i := 0; len(slots) < maxUploads; i++ {
+		if i == 500 {
+			t.Fatal("the stalled uploads never took their slots")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	var blank, body bytes.Buffer
+	if err := png.Encode(&blank, newSheet(t, 2, 2).Gray); err != nil {
+		t.Fatal(err)
+	}
+	mw := multipart.NewWriter(&body)
+	part, _ := mw.CreateFormFile("label", "blank.png")
+	part.Write(blank.Bytes())
+	mw.Close()
+	done := make(chan int, 1)
+	go func() {
+		res, err := http.Post(front.URL+"/convert", mw.FormDataContentType(), &body)
+		if err != nil {
+			done <- 0
+			return
+		}
+		res.Body.Close()
+		done <- res.StatusCode
+	}()
+
+	select {
+	case code := <-done:
+		t.Fatalf("an upload was served (status %d) while every slot was taken", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	stalled[0].CloseWithError(io.ErrUnexpectedEOF)
+	select {
+	case code := <-done:
+		if code != http.StatusUnprocessableEntity {
+			t.Errorf("waiting upload: status %d, want 422", code)
+		}
+	case <-time.After(testWait):
+		t.Error("the waiting upload was never served")
+	}
+	stalled[1].CloseWithError(io.ErrUnexpectedEOF)
+}
 
 func TestConversionTimeout(t *testing.T) {
 	conv, err := NewConverter()
